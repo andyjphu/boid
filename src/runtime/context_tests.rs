@@ -632,31 +632,21 @@ async fn api_cache_boundaries_survive_checkpoints_and_new_user_turn_then_clear()
 }
 
 #[tokio::test]
-async fn configured_kb_skill_is_visible_on_first_local_model_request() {
+async fn fresh_kb_has_only_bundle_then_reads_a_new_skill_on_next_turn() {
     let mut fixture = Fixture::new().await;
     let state = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
     let kb = tempfile::tempdir().unwrap();
     let prompt = kb.path().join("SYSTEM.md");
     std::fs::write(&prompt, "Base prompt fixture").unwrap();
+    std::fs::write(kb.path().join(".kbignore"), "is-old/\n").unwrap();
+    let archived = kb.path().join("is-old/skills/old-skill");
+    std::fs::create_dir_all(&archived).unwrap();
     std::fs::write(
-        kb.path().join(".kbignore"),
-        "is-old/\nskills/core/boid-agent-memory/\n",
+        archived.join("SKILL.md"),
+        "---\nname: old-skill\ndescription: Fixture\n---\nBody\n",
     )
     .unwrap();
-    for (folder, name) in [
-        ("skills/core/visible", "visible-kb-skill"),
-        ("skills/core/boid-agent-memory", "boid-agent-memory"),
-        ("is-old/skills/hidden", "hidden-old-skill"),
-    ] {
-        let dir = kb.path().join(folder);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("SKILL.md"),
-            format!("---\nname: {name}\ndescription: Fixture\n---\nBody\n"),
-        )
-        .unwrap();
-    }
     let hub = Hub::open_with_kb_prompt(
         Client::test_client_at(fixture.endpoint.clone()),
         state.path().into(),
@@ -665,20 +655,47 @@ async fn configured_kb_skill_is_visible_on_first_local_model_request() {
         kb.path().into(),
     )
     .unwrap();
-    let agent = create(&hub, work.path(), "kb-first-turn", "Check the fixture.");
-    let (request, release) = fixture.next().await;
-    let instructions = request["instructions"].as_str().unwrap();
+    let agent = create(&hub, work.path(), "kb-first-turn", "Check the empty KB.");
+    let (first, release) = fixture.next().await;
+    let instructions = first["instructions"].as_str().unwrap();
     assert!(instructions.contains("Base prompt fixture"));
-    assert!(instructions.contains("visible-kb-skill"));
-    assert!(!instructions.contains("hidden-old-skill"));
-    assert!(!instructions.contains("boid-agent-memory"));
+    assert!(instructions.contains("humanizer"));
+    assert!(!instructions.contains("old-skill"));
     assert!(
-        request["tools"]
+        first["tools"]
             .as_array()
             .unwrap()
             .iter()
             .any(|t| t["name"] == "read_skill")
     );
+    release.send(json!([])).unwrap();
+    idle(&hub, &agent.id).await;
+    let current = kb.path().join("skills/current");
+    std::fs::create_dir_all(&current).unwrap();
+    std::fs::write(
+        current.join("SKILL.md"),
+        "---\nname: new-kb-skill\ndescription: Fixture\n---\nBody\n",
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        if hub.skill_catalog(&agent.id).unwrap()["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "new-kb-skill")
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    hub.message(&agent.id, "Check the new skill.".into())
+        .unwrap();
+    let (second, release) = fixture.next().await;
+    let instructions = second["instructions"].as_str().unwrap();
+    assert!(instructions.contains("new-kb-skill"));
+    assert!(!instructions.contains("old-skill"));
     release.send(json!([])).unwrap();
     idle(&hub, &agent.id).await;
     hub.shutdown().await;

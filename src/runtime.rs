@@ -3199,52 +3199,14 @@ mod tests {
     use super::*;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn configured_kb_root_supplies_exact_existing_skill_catalog() {
+    async fn configured_kb_root_starts_fresh_and_finds_new_skills() {
         use std::os::unix::fs::symlink;
         let state = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
         let kb = tempfile::tempdir().unwrap();
         let prompt = kb.path().join("SYSTEM.md");
         std::fs::write(&prompt, "base prompt").unwrap();
-        std::fs::write(
-            kb.path().join(".kbignore"),
-            "is-old/\nskills/core/boid-agent-memory/\n",
-        )
-        .unwrap();
-        let core = [
-            "asd-ste100",
-            "boid-agent-memory",
-            "boid-concise-ack",
-            "bug-report",
-            "challenge-review",
-            "eject-context",
-            "environment-construction-judgement",
-            "oai-compact",
-            "research-evidence",
-        ];
-        let mut package_dirs = Vec::new();
-        for name in core {
-            let path = kb.path().join("skills/core").join(name);
-            std::fs::create_dir_all(&path).unwrap();
-            std::fs::write(
-                path.join("SKILL.md"),
-                format!("---\nname: {name}\ndescription: test\n---\nbody\n"),
-            )
-            .unwrap();
-            if name != "boid-agent-memory" {
-                package_dirs.push(path);
-            }
-        }
-        let gmcp = kb
-            .path()
-            .join("skills/external/gmcpNOW/installed/1ba03a9865f0215a");
-        std::fs::create_dir_all(&gmcp).unwrap();
-        std::fs::write(
-            gmcp.join("SKILL.md"),
-            "---\nname: gmcpNOW\ndescription: test\n---\nbody\n",
-        )
-        .unwrap();
-        package_dirs.push(gmcp);
+        std::fs::write(kb.path().join(".kbignore"), "is-old/\n").unwrap();
         let old = kb.path().join("is-old/skills/archived");
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(
@@ -3252,12 +3214,8 @@ mod tests {
             "---\nname: archived\ndescription: test\n---\nbody\n",
         )
         .unwrap();
+        std::fs::create_dir_all(kb.path().join("skills")).unwrap();
         symlink(&old, kb.path().join("skills/old-alias")).unwrap();
-        symlink(
-            kb.path().join("skills/core/boid-agent-memory"),
-            kb.path().join("skills/retired-memory-alias"),
-        )
-        .unwrap();
         let hub = Hub::open_with_kb_prompt(
             Client::test_client(),
             state.path().into(),
@@ -3275,33 +3233,35 @@ mod tests {
             .unwrap();
         let catalog = hub.skill_catalog(&view.id).unwrap();
         assert_eq!(catalog["warnings"], json!([]));
-        let skills = catalog["skills"].as_array().unwrap();
-        let names: BTreeSet<_> = skills
+        let names: Vec<_> = catalog["skills"]
+            .as_array()
+            .unwrap()
             .iter()
             .map(|skill| skill["name"].as_str().unwrap())
             .collect();
-        let expected: BTreeSet<_> = core
-            .into_iter()
-            .filter(|name| *name != "boid-agent-memory")
-            .chain(["gmcpNOW", "humanizer"])
-            .collect();
-        assert_eq!(names, expected);
-        assert_eq!(skills.len(), 10);
-        let ids: BTreeSet<_> = skills
-            .iter()
-            .map(|skill| skill["id"].as_str().unwrap())
-            .collect();
-        for directory in package_dirs {
-            assert!(
-                ids.contains(
-                    directory
-                        .join("SKILL.md")
-                        .canonicalize()
-                        .unwrap()
-                        .to_str()
-                        .unwrap()
-                )
-            );
+        assert_eq!(names, ["humanizer"]);
+        let active = kb.path().join("skills/current");
+        std::fs::create_dir_all(&active).unwrap();
+        std::fs::write(
+            active.join("SKILL.md"),
+            "---\nname: current\ndescription: test\n---\nbody\n",
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let next = hub.skill_catalog(&view.id).unwrap();
+            if next["skills"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == "current")
+            {
+                assert_eq!(next["skills"].as_array().unwrap().len(), 2);
+                assert_eq!(next["warnings"], json!([]));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
