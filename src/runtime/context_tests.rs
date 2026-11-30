@@ -639,9 +639,14 @@ async fn configured_kb_skill_is_visible_on_first_local_model_request() {
     let kb = tempfile::tempdir().unwrap();
     let prompt = kb.path().join("SYSTEM.md");
     std::fs::write(&prompt, "Base prompt fixture").unwrap();
-    std::fs::write(kb.path().join(".kbignore"), "is-old/\n").unwrap();
+    std::fs::write(
+        kb.path().join(".kbignore"),
+        "is-old/\nskills/core/boid-agent-memory/\n",
+    )
+    .unwrap();
     for (folder, name) in [
         ("skills/core/visible", "visible-kb-skill"),
+        ("skills/core/boid-agent-memory", "boid-agent-memory"),
         ("is-old/skills/hidden", "hidden-old-skill"),
     ] {
         let dir = kb.path().join(folder);
@@ -666,6 +671,7 @@ async fn configured_kb_skill_is_visible_on_first_local_model_request() {
     assert!(instructions.contains("Base prompt fixture"));
     assert!(instructions.contains("visible-kb-skill"));
     assert!(!instructions.contains("hidden-old-skill"));
+    assert!(!instructions.contains("boid-agent-memory"));
     assert!(
         request["tools"]
             .as_array()

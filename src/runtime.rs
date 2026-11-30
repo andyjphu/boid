@@ -3206,7 +3206,11 @@ mod tests {
         let kb = tempfile::tempdir().unwrap();
         let prompt = kb.path().join("SYSTEM.md");
         std::fs::write(&prompt, "base prompt").unwrap();
-        std::fs::write(kb.path().join(".kbignore"), "is-old/\n").unwrap();
+        std::fs::write(
+            kb.path().join(".kbignore"),
+            "is-old/\nskills/core/boid-agent-memory/\n",
+        )
+        .unwrap();
         let core = [
             "asd-ste100",
             "boid-agent-memory",
@@ -3227,7 +3231,9 @@ mod tests {
                 format!("---\nname: {name}\ndescription: test\n---\nbody\n"),
             )
             .unwrap();
-            package_dirs.push(path);
+            if name != "boid-agent-memory" {
+                package_dirs.push(path);
+            }
         }
         let gmcp = kb
             .path()
@@ -3247,6 +3253,11 @@ mod tests {
         )
         .unwrap();
         symlink(&old, kb.path().join("skills/old-alias")).unwrap();
+        symlink(
+            kb.path().join("skills/core/boid-agent-memory"),
+            kb.path().join("skills/retired-memory-alias"),
+        )
+        .unwrap();
         let hub = Hub::open_with_kb_prompt(
             Client::test_client(),
             state.path().into(),
@@ -3269,9 +3280,13 @@ mod tests {
             .iter()
             .map(|skill| skill["name"].as_str().unwrap())
             .collect();
-        let expected: BTreeSet<_> = core.into_iter().chain(["gmcpNOW", "humanizer"]).collect();
+        let expected: BTreeSet<_> = core
+            .into_iter()
+            .filter(|name| *name != "boid-agent-memory")
+            .chain(["gmcpNOW", "humanizer"])
+            .collect();
         assert_eq!(names, expected);
-        assert_eq!(skills.len(), 11);
+        assert_eq!(skills.len(), 10);
         let ids: BTreeSet<_> = skills
             .iter()
             .map(|skill| skill["id"].as_str().unwrap())
