@@ -12,11 +12,22 @@ unknown bracketed selections report an error.
 
 ## Adding and configuring skills
 
-Put a complete package containing `SKILL.md` in `BOID_STATE_DIR/skills`
-(default `~/.local/share/boid/skills`). This is Boid's only runtime discovery
-folder, independent of the agent working directory. Compiled-in Humanizer remains
-available. Shared `.agents/skills`, `/etc/codex/skills`, repository skill roots,
-and `BOID_SKILL_PATHS` are not scanned. Other harnesses keep their own installs.
+Put a complete package containing `SKILL.md` under `KB_ADDR/skills` (default
+configured KB: `~/boid-kb/skills`). This is Boid's runtime discovery folder
+when the server has its normal site configuration. In-memory test hubs without
+a site configuration retain their separate state-directory skill root. The
+compiled-in Humanizer remains available. Shared `.agents/skills`, repository
+skill roots, and `BOID_SKILL_PATHS` are not scanned. Other harnesses keep their
+own installs.
+
+The KB root's `.kbignore` prunes directory paths before skill discovery and
+wiki rendering. Each non-comment line is a literal KB-relative directory ending
+in `/`, such as `is-old/` or `skills/retired/`; blank lines and `#` comments are
+allowed. Glob patterns and negation are not supported. Symlink targets inside
+ignored directories or outside the KB cannot provide skills. An invalid ignore
+file leaves KB skills undiscovered with a visible warning instead of scanning
+unreviewed content. Ignore-file changes are included in the background skill
+snapshot refresh.
 
 Copy the entire package, including scripts, references, assets and licenses.
 Repository `skills/` contains installable packages; copy the chosen package into

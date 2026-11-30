@@ -43,6 +43,60 @@ struct Policy {
     products: Vec<String>,
 }
 
+#[derive(Default)]
+struct KbIgnore {
+    kb: Option<PathBuf>,
+    directories: Vec<PathBuf>,
+}
+impl KbIgnore {
+    fn load(root: &Path) -> Result<Self> {
+        let Some(parent) = root.parent() else {
+            return Ok(Self::default());
+        };
+        let file = parent.join(".kbignore");
+        if !file.exists() {
+            return Ok(Self::default());
+        }
+        let kb = parent.canonicalize()?;
+        let text = read_text(&file)?;
+        let mut directories = vec![];
+        for (index, line) in text.lines().enumerate() {
+            let rule = line.trim();
+            if rule.is_empty() || rule.starts_with('#') {
+                continue;
+            }
+            let without_leading = rule.strip_prefix('/').unwrap_or(rule);
+            let relative = without_leading.strip_suffix('/').unwrap_or(without_leading);
+            if !rule.ends_with('/')
+                || relative.split('/').any(|part| {
+                    part.is_empty()
+                        || matches!(part, "." | "..")
+                        || part.chars().any(|ch| matches!(ch, '*' | '?' | '\\'))
+                })
+            {
+                bail!(
+                    "{}:{}: expected a literal KB-relative directory ending in /",
+                    file.display(),
+                    index + 1
+                );
+            }
+            directories.push(kb.join(relative));
+        }
+        Ok(Self {
+            kb: Some(kb),
+            directories,
+        })
+    }
+    fn excluded(&self, path: &Path) -> bool {
+        self.directories
+            .iter()
+            .any(|directory| path.starts_with(directory))
+    }
+    fn outside(&self, path: &Path) -> bool {
+        self.kb.as_ref().is_some_and(|kb| !path.starts_with(kb))
+    }
+}
+
 // Runtime packages belong to this Boid instance, never to another harness's
 // global or repository skill roots. None is used by in-memory test hubs.
 pub fn roots(root: Option<&Path>) -> Vec<PathBuf> {
@@ -103,9 +157,19 @@ fn scan_inner(roots: &[PathBuf], config_path: &Path, cancelled: &AtomicBool) -> 
     let mut visited = BTreeSet::new();
     let mut paths = BTreeSet::new();
     for root in roots {
+        let ignore = match KbIgnore::load(root) {
+            Ok(ignore) => ignore,
+            Err(error) => {
+                snapshot.warnings.push(format!(
+                    "Invalid .kbignore; KB skills were not scanned: {error}"
+                ));
+                continue;
+            }
+        };
         walk(
             root,
             0,
+            &ignore,
             &mut visited,
             &mut paths,
             &mut snapshot.warnings,
@@ -150,12 +214,13 @@ fn scan_inner(roots: &[PathBuf], config_path: &Path, cancelled: &AtomicBool) -> 
 fn walk(
     path: &Path,
     depth: usize,
+    ignore: &KbIgnore,
     visited: &mut BTreeSet<PathBuf>,
     files: &mut BTreeSet<PathBuf>,
     warnings: &mut Vec<String>,
     cancelled: &AtomicBool,
 ) {
-    if cancelled.load(Ordering::Acquire) {
+    if cancelled.load(Ordering::Acquire) || ignore.excluded(path) {
         return;
     }
     let canonical = match path.canonicalize() {
@@ -166,6 +231,16 @@ fn walk(
             return;
         }
     };
+    if ignore.excluded(&canonical) {
+        return;
+    }
+    if ignore.outside(&canonical) {
+        warnings.push(format!(
+            "{}: skill directory resolves outside the KB",
+            path.display()
+        ));
+        return;
+    }
     if visited.contains(&canonical) {
         return;
     }
@@ -180,6 +255,11 @@ fn walk(
     let skill = canonical.join("SKILL.md");
     if skill.exists() {
         match skill.canonicalize() {
+            Ok(p) if ignore.excluded(&p) => (),
+            Ok(p) if ignore.outside(&p) => warnings.push(format!(
+                "{}: skill file resolves outside the KB",
+                skill.display()
+            )),
             Ok(p) => {
                 files.insert(p);
             }
@@ -202,7 +282,15 @@ fn walk(
             }
             directories.sort();
             for directory in directories {
-                walk(&directory, depth + 1, visited, files, warnings, cancelled);
+                walk(
+                    &directory,
+                    depth + 1,
+                    ignore,
+                    visited,
+                    files,
+                    warnings,
+                    cancelled,
+                );
             }
         }
         Err(e) => warnings.push(format!("{}: {e}", canonical.display())),
@@ -282,11 +370,26 @@ pub(super) fn fingerprint(
     let roots = roots(root);
     let mut visited = BTreeSet::new();
     let mut files = BTreeSet::new();
+    let mut ignore_files = vec![];
     for root in &roots {
-        walk(root, 0, &mut visited, &mut files, &mut vec![], cancelled);
+        if let Some(parent) = root.parent() {
+            ignore_files.push(parent.join(".kbignore"));
+        }
+        if let Ok(ignore) = KbIgnore::load(root) {
+            walk(
+                root,
+                0,
+                &ignore,
+                &mut visited,
+                &mut files,
+                &mut vec![],
+                cancelled,
+            );
+        }
     }
     let mut paths = visited;
     paths.extend(roots);
+    paths.extend(ignore_files);
     paths.insert(cwd.join(".boid/skills.json"));
     for file in files {
         paths.insert(file.parent()?.join("agents/openai.yaml"));
@@ -316,6 +419,87 @@ pub(super) fn fingerprint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kb_ignore_prunes_directories_and_symlink_aliases() {
+        use std::os::unix::fs::symlink;
+        let work = tempfile::tempdir().unwrap();
+        let kb = work.path().join("kb");
+        let root = kb.join("skills");
+        let active = root.join("core/active");
+        let old = kb.join("is-old/archived");
+        let outside = work.path().join("outside");
+        for (path, name) in [
+            (&active, "active"),
+            (&old, "archived"),
+            (&outside, "outside"),
+        ] {
+            fs::create_dir_all(path).unwrap();
+            fs::write(
+                path.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: test\n---\nbody\n"),
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(root.join("file-alias")).unwrap();
+        symlink(&old, root.join("old-alias")).unwrap();
+        symlink(&outside, root.join("external-alias")).unwrap();
+        symlink(old.join("SKILL.md"), root.join("file-alias/SKILL.md")).unwrap();
+        fs::write(kb.join(".kbignore"), "# Retired material\nis-old/\n").unwrap();
+        let snapshot = scan(work.path(), Some(&root));
+        let names: Vec<_> = snapshot.skills.values().map(|s| s.name.as_str()).collect();
+        assert_eq!(names.len(), 2); // active plus the compiled-in Humanizer
+        assert!(names.contains(&"active") && names.contains(&"humanizer"));
+        assert!(
+            snapshot
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("outside the KB"))
+        );
+    }
+
+    #[test]
+    fn kb_ignore_edit_changes_fingerprint_and_invalid_rules_fail_closed() {
+        let work = tempfile::tempdir().unwrap();
+        let kb = work.path().join("kb");
+        let root = kb.join("skills");
+        let hidden = root.join("hidden");
+        fs::create_dir_all(&hidden).unwrap();
+        fs::write(
+            hidden.join("SKILL.md"),
+            "---\nname: hidden\ndescription: test\n---\nbody\n",
+        )
+        .unwrap();
+        let rules = kb.join(".kbignore");
+        fs::write(&rules, "skills/hidden/\n").unwrap();
+        let before = fingerprint(work.path(), Some(&root), &AtomicBool::new(false)).unwrap();
+        assert!(
+            !scan(work.path(), Some(&root))
+                .skills
+                .values()
+                .any(|s| s.name == "hidden")
+        );
+        fs::write(&rules, "# No directories ignored\n").unwrap();
+        let after = fingerprint(work.path(), Some(&root), &AtomicBool::new(false)).unwrap();
+        assert!(before != after);
+        assert!(
+            scan(work.path(), Some(&root))
+                .skills
+                .values()
+                .any(|s| s.name == "hidden")
+        );
+        for rule in ["../outside/\n", "is-old//\n", "is-old/./\n"] {
+            fs::write(&rules, rule).unwrap();
+            let invalid = scan(work.path(), Some(&root));
+            assert!(!invalid.skills.values().any(|s| s.name == "hidden"));
+            assert!(
+                invalid
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("Invalid .kbignore"))
+            );
+        }
+    }
 
     #[test]
     fn only_boid_root_is_discovered_and_supporting_files_stay_with_package() {

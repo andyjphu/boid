@@ -120,11 +120,12 @@ async fn serve_configured(
     let auth = client.auth.clone();
     let api_key_available = client.key_available();
     let hub = match &site {
-        Some(config) => Hub::open_with_prompt(
+        Some(config) => Hub::open_with_kb_prompt(
             client,
             state_dir.clone(),
             config.prompt_path.clone(),
             config.prompt.clone(),
+            config.kb.clone(),
         )?,
         None => Hub::open(client, state_dir.clone())?,
     };

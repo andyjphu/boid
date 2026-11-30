@@ -630,3 +630,50 @@ async fn api_cache_boundaries_survive_checkpoints_and_new_user_turn_then_clear()
     idle(&hub, &agent.id).await;
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn configured_kb_skill_is_visible_on_first_local_model_request() {
+    let mut fixture = Fixture::new().await;
+    let state = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let kb = tempfile::tempdir().unwrap();
+    let prompt = kb.path().join("SYSTEM.md");
+    std::fs::write(&prompt, "Base prompt fixture").unwrap();
+    std::fs::write(kb.path().join(".kbignore"), "is-old/\n").unwrap();
+    for (folder, name) in [
+        ("skills/core/visible", "visible-kb-skill"),
+        ("is-old/skills/hidden", "hidden-old-skill"),
+    ] {
+        let dir = kb.path().join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Fixture\n---\nBody\n"),
+        )
+        .unwrap();
+    }
+    let hub = Hub::open_with_kb_prompt(
+        Client::test_client_at(fixture.endpoint.clone()),
+        state.path().into(),
+        prompt,
+        "Base prompt fixture".into(),
+        kb.path().into(),
+    )
+    .unwrap();
+    let agent = create(&hub, work.path(), "kb-first-turn", "Check the fixture.");
+    let (request, release) = fixture.next().await;
+    let instructions = request["instructions"].as_str().unwrap();
+    assert!(instructions.contains("Base prompt fixture"));
+    assert!(instructions.contains("visible-kb-skill"));
+    assert!(!instructions.contains("hidden-old-skill"));
+    assert!(
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "read_skill")
+    );
+    release.send(json!([])).unwrap();
+    idle(&hub, &agent.id).await;
+    hub.shutdown().await;
+}

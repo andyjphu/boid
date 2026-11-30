@@ -518,16 +518,44 @@ impl Hub {
         path: PathBuf,
         text: String,
     ) -> Result<Self> {
-        Self::with_store_prompt(client, SessionStore::open(state_dir)?, Some(path), text)
+        Self::with_store_prompt(
+            client,
+            SessionStore::open(state_dir)?,
+            Some(path),
+            text,
+            None,
+        )
+    }
+    pub fn open_with_kb_prompt(
+        client: Client,
+        state_dir: PathBuf,
+        path: PathBuf,
+        text: String,
+        kb: PathBuf,
+    ) -> Result<Self> {
+        Self::with_store_prompt(
+            client,
+            SessionStore::open(state_dir)?,
+            Some(path),
+            text,
+            Some(kb.join("skills")),
+        )
     }
     fn with_store(client: Client, store: SessionStore) -> Result<Self> {
-        Self::with_store_prompt(client, store, None, include_str!("PRINCIPLES.md").into())
+        Self::with_store_prompt(
+            client,
+            store,
+            None,
+            include_str!("PRINCIPLES.md").into(),
+            None,
+        )
     }
     fn with_store_prompt(
         client: Client,
         store: SessionStore,
         prompt_path: Option<PathBuf>,
         default_prompt: String,
+        skill_root: Option<PathBuf>,
     ) -> Result<Self> {
         crate::blocking::run(|| {
             let agent_names: Vec<String> = serde_json::from_str(include_str!("agent-names.json"))
@@ -555,7 +583,7 @@ impl Hub {
             let mut recovery_messages = messages.clone();
             let (events, _) = broadcast::channel(512);
             let skill_cache = crate::skills::cache::Cache::new(
-                store.state_directory().map(|root| root.join("skills")),
+                skill_root.or_else(|| store.state_directory().map(|root| root.join("skills"))),
             );
             let hub = Self(Arc::new(Inner {
                 prompt_path,
@@ -3169,6 +3197,98 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn configured_kb_root_supplies_exact_existing_skill_catalog() {
+        use std::os::unix::fs::symlink;
+        let state = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let kb = tempfile::tempdir().unwrap();
+        let prompt = kb.path().join("SYSTEM.md");
+        std::fs::write(&prompt, "base prompt").unwrap();
+        std::fs::write(kb.path().join(".kbignore"), "is-old/\n").unwrap();
+        let core = [
+            "asd-ste100",
+            "boid-agent-memory",
+            "boid-concise-ack",
+            "bug-report",
+            "challenge-review",
+            "eject-context",
+            "environment-construction-judgement",
+            "oai-compact",
+            "research-evidence",
+        ];
+        let mut package_dirs = Vec::new();
+        for name in core {
+            let path = kb.path().join("skills/core").join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(
+                path.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: test\n---\nbody\n"),
+            )
+            .unwrap();
+            package_dirs.push(path);
+        }
+        let gmcp = kb
+            .path()
+            .join("skills/external/gmcpNOW/installed/1ba03a9865f0215a");
+        std::fs::create_dir_all(&gmcp).unwrap();
+        std::fs::write(
+            gmcp.join("SKILL.md"),
+            "---\nname: gmcpNOW\ndescription: test\n---\nbody\n",
+        )
+        .unwrap();
+        package_dirs.push(gmcp);
+        let old = kb.path().join("is-old/skills/archived");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(
+            old.join("SKILL.md"),
+            "---\nname: archived\ndescription: test\n---\nbody\n",
+        )
+        .unwrap();
+        symlink(&old, kb.path().join("skills/old-alias")).unwrap();
+        let hub = Hub::open_with_kb_prompt(
+            Client::test_client(),
+            state.path().into(),
+            prompt,
+            "base prompt".into(),
+            kb.path().into(),
+        )
+        .unwrap();
+        let view = hub
+            .create(Create {
+                name: "testkb".into(),
+                cwd: work.path().to_string_lossy().into(),
+                message: String::new(),
+            })
+            .unwrap();
+        let catalog = hub.skill_catalog(&view.id).unwrap();
+        assert_eq!(catalog["warnings"], json!([]));
+        let skills = catalog["skills"].as_array().unwrap();
+        let names: BTreeSet<_> = skills
+            .iter()
+            .map(|skill| skill["name"].as_str().unwrap())
+            .collect();
+        let expected: BTreeSet<_> = core.into_iter().chain(["gmcpNOW", "humanizer"]).collect();
+        assert_eq!(names, expected);
+        assert_eq!(skills.len(), 11);
+        let ids: BTreeSet<_> = skills
+            .iter()
+            .map(|skill| skill["id"].as_str().unwrap())
+            .collect();
+        for directory in package_dirs {
+            assert!(
+                ids.contains(
+                    directory
+                        .join("SKILL.md")
+                        .canonicalize()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                )
+            );
+        }
+    }
 
     #[test]
     fn automatic_bird_names_select_unused_tiers_from_entropy() {
