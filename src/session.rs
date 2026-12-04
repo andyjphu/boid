@@ -29,6 +29,16 @@ impl ContextUsage {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct SubagentScope {
+    pub parent_id: String,
+    pub target_id: String,
+    pub template: String,
+    pub call_id: String,
+    pub authorization_entry: String,
+    pub arguments_digest: String,
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,6 +56,8 @@ pub struct Session {
     pub skill_warnings: Vec<String>,
     #[serde(default)]
     pub profile: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) subagent: Option<SubagentScope>,
     request_in_flight: bool,
     // Optimization only: immutable-item identity validates the prior boundary.
     // Restart begins a fresh cursor; it never rewrites persisted history.
@@ -267,6 +279,9 @@ impl Session {
         session
     }
     pub fn ensure_peer_trace_tool(&mut self) {
+        if self.subagent.is_some() {
+            return;
+        }
         if let Some(tools) = self.tools.as_array_mut() {
             // Saved calls retain the legacy name; new requests advertise only the current tool.
             tools.retain(|tool| tool["name"] != "set_working_context");
@@ -277,6 +292,7 @@ impl Session {
                 tool_calls::role_context_definition(),
                 tool_calls::agent_color_definition(),
                 tool_calls::eject_context_definition(),
+                tool_calls::spawn_subagent_definition(),
             ] {
                 if let Some(tool) = tools
                     .iter_mut()
@@ -438,6 +454,9 @@ impl Session {
         self.history.push(json!({"role":"user","content":text}));
     }
     pub fn refresh_tools(&mut self) {
+        if self.subagent.is_some() {
+            return;
+        }
         if let Some(tools) = self.tools.as_array_mut() {
             if !tools.iter().any(|tool| tool["name"] == "oai_compact") {
                 tools.push(tool_calls::compaction_definition());
@@ -681,84 +700,98 @@ impl Session {
         let call = self.running.as_ref().expect("running call");
         #[cfg(test)]
         client.test_handoff_mark("tool_dispatch");
-        let result = match call.name.as_str() {
-            "oai_compact" => match serde_json::from_str::<Value>(&call.arguments) {
-                Ok(value) if value == json!({}) => {
-                    self.compact_requested = true;
-                    self.compact_resume = true;
-                    json!({"queued":true,"message":"Compaction will run after the current tool batch."})
-                }
-                _ => json!({"error":"oai_compact expects an empty JSON object."}),
-            },
-            "list_skills" => {
-                json!({"skills":skills::catalog::list(&self.skills), "warnings":self.skill_warnings})
-            }
-            "read_skill" => skills::read(&self.skills, &call.arguments),
-            "list_agents" => hub.peers(),
-            "eject_context" => match serde_json::from_str::<Value>(&call.arguments) {
-                Ok(value) if value == json!({}) => hub
-                    .eject_context(id)
+        let result = if self.subagent.is_some()
+            && !matches!(
+                call.name.as_str(),
+                "read_peer_trace" | "submit_subagent_findings"
+            ) {
+            json!({"error":"This subagent cannot use that tool."})
+        } else {
+            match call.name.as_str() {
+                "spawn_subagent" => hub
+                    .spawn_subagent(id, &call.id, &call.arguments)
                     .unwrap_or_else(|error| json!({"error":error.to_string()})),
-                _ => json!({"error":"eject_context expects an empty JSON object."}),
-            },
-            "set_agent_color" => hub
-                .set_agent_color(id, &call.arguments)
-                .unwrap_or_else(|error| json!({"error":error.to_string()})),
-            "set_role_context" | "set_working_context" => hub
-                .set_working_context(id, &call.arguments)
-                .unwrap_or_else(|error| json!({"error":error.to_string()})),
-            "prompt_user" => {
-                match serde_json::from_str::<crate::runtime::PromptArgs>(&call.arguments) {
-                    Ok(args) => hub
-                        .prompt_user(id, &call.id, args)
-                        .await
+                "submit_subagent_findings" => hub
+                    .submit_subagent_findings(id, &call.arguments)
+                    .unwrap_or_else(|error| json!({"error":error.to_string()})),
+                "oai_compact" => match serde_json::from_str::<Value>(&call.arguments) {
+                    Ok(value) if value == json!({}) => {
+                        self.compact_requested = true;
+                        self.compact_resume = true;
+                        json!({"queued":true,"message":"Compaction will run after the current tool batch."})
+                    }
+                    _ => json!({"error":"oai_compact expects an empty JSON object."}),
+                },
+                "list_skills" => {
+                    json!({"skills":skills::catalog::list(&self.skills), "warnings":self.skill_warnings})
+                }
+                "read_skill" => skills::read(&self.skills, &call.arguments),
+                "list_agents" => hub.peers(),
+                "eject_context" => match serde_json::from_str::<Value>(&call.arguments) {
+                    Ok(value) if value == json!({}) => hub
+                        .eject_context(id)
                         .unwrap_or_else(|error| json!({"error":error.to_string()})),
-                    Err(error) => json!({"error":error.to_string()}),
+                    _ => json!({"error":"eject_context expects an empty JSON object."}),
+                },
+                "set_agent_color" => hub
+                    .set_agent_color(id, &call.arguments)
+                    .unwrap_or_else(|error| json!({"error":error.to_string()})),
+                "set_role_context" | "set_working_context" => hub
+                    .set_working_context(id, &call.arguments)
+                    .unwrap_or_else(|error| json!({"error":error.to_string()})),
+                "prompt_user" => {
+                    match serde_json::from_str::<crate::runtime::PromptArgs>(&call.arguments) {
+                        Ok(args) => hub
+                            .prompt_user(id, &call.id, args)
+                            .await
+                            .unwrap_or_else(|error| json!({"error":error.to_string()})),
+                        Err(error) => json!({"error":error.to_string()}),
+                    }
                 }
+                "read_peer_trace" => hub.read_peer_trace(id, &call.arguments),
+                "clear_peer_context_first_half" => hub
+                    .clear_peer_context_first_half(id, &call.arguments)
+                    .await
+                    .unwrap_or_else(|error| json!({"error":error.to_string()})),
+                "wake_agent" => {
+                    #[derive(serde::Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Wake {
+                        to: String,
+                        text: String,
+                    }
+                    match serde_json::from_str::<Wake>(&call.arguments) {
+                        Ok(wake) => hub
+                            .wake_peer(id, &wake.to, &wake.text, &call.id, &sender_entry)
+                            .unwrap_or_else(|error| json!({"error":error.to_string()})),
+                        Err(error) => json!({"error":error.to_string()}),
+                    }
+                }
+                "send_message" => {
+                    #[derive(serde::Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Message {
+                        to: String,
+                        text: String,
+                        #[serde(default)]
+                        urgency: Option<crate::runtime::Urgency>,
+                    }
+                    match serde_json::from_str::<Message>(&call.arguments) {
+                        Ok(message) => hub
+                            .send_communication(
+                                id,
+                                &message.to,
+                                &message.text,
+                                message.urgency.unwrap_or_default(),
+                                &call.id,
+                                &sender_entry,
+                            )
+                            .unwrap_or_else(|e| json!({"error":e.to_string()})),
+                        Err(error) => json!({"error":error.to_string()}),
+                    }
+                }
+                _ => tool_calls::execute(tools, &call.name, &call.arguments).await,
             }
-            "read_peer_trace" => hub.read_peer_trace(id, &call.arguments),
-            "clear_peer_context_first_half" => hub
-                .clear_peer_context_first_half(id, &call.arguments)
-                .await
-                .unwrap_or_else(|error| json!({"error":error.to_string()})),
-            "wake_agent" => {
-                #[derive(serde::Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Wake {
-                    to: String,
-                    text: String,
-                }
-                match serde_json::from_str::<Wake>(&call.arguments) {
-                    Ok(wake) => hub
-                        .wake_peer(id, &wake.to, &wake.text, &call.id, &sender_entry)
-                        .unwrap_or_else(|error| json!({"error":error.to_string()})),
-                    Err(error) => json!({"error":error.to_string()}),
-                }
-            }
-            "send_message" => {
-                #[derive(serde::Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Message {
-                    to: String,
-                    text: String,
-                    #[serde(default)]
-                    urgency: Option<crate::runtime::Urgency>,
-                }
-                match serde_json::from_str::<Message>(&call.arguments) {
-                    Ok(message) => hub
-                        .send_communication(
-                            id,
-                            &message.to,
-                            &message.text,
-                            message.urgency.unwrap_or_default(),
-                            &call.id,
-                            &sender_entry,
-                        )
-                        .unwrap_or_else(|e| json!({"error":e.to_string()})),
-                    Err(error) => json!({"error":error.to_string()}),
-                }
-            }
-            _ => tool_calls::execute(tools, &call.name, &call.arguments).await,
         };
         #[cfg(test)]
         client.test_handoff_mark("tool_return");
@@ -797,5 +830,73 @@ impl Session {
             )],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod subagent_dispatch_tests {
+    use super::*;
+    use crate::runtime::{Create, Hub};
+    #[tokio::test]
+    async fn report_tool_dispatch_persists_notice_and_stops_child() {
+        let state = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let hub = Hub::open(Client::test_client(), state.path().to_owned()).unwrap();
+        let make = || Create {
+            name: String::new(),
+            cwd: work.path().to_string_lossy().into(),
+            message: String::new(),
+        };
+        let parent = hub.create(make()).unwrap();
+        let target = hub.create(make()).unwrap();
+        let child = hub.create(make()).unwrap();
+        let mut session = Session::new(
+            "test".into(),
+            "review".into(),
+            json!([
+                tool_calls::peer_trace_definition(),
+                tool_calls::submit_subagent_findings_definition()
+            ]),
+            format!("child {}", child.id),
+        );
+        session.subagent = Some(SubagentScope {
+            parent_id: parent.id.clone(),
+            target_id: target.id,
+            template: "trajectory_review".into(),
+            call_id: "fixture-call".into(),
+            authorization_entry: "fixture-user-entry".into(),
+            arguments_digest: "fixture".into(),
+        });
+        session.pending.push_back(Call {
+            id: "report-call".into(),
+            name: "submit_subagent_findings".into(),
+            arguments: json!({"report":"Review: no supported defect. Target index 1."}).to_string(),
+            argument_entry: None,
+        });
+        hub.checkpoint(&child.id, &session).unwrap();
+        let tools = Tools::new(work.path()).unwrap();
+        assert!(
+            session
+                .step(&Client::test_client(), &tools, &hub, &child.id)
+                .await
+                .unwrap()
+        );
+        let view = hub.view(&child.id).unwrap();
+        assert!(
+            view.entries
+                .iter()
+                .any(|entry| entry.kind == "tool_result" && entry.text.contains("subagent_status"))
+        );
+        let report = state
+            .path()
+            .join("subagent-findings")
+            .join(format!("{}.json", child.id));
+        assert!(report.exists());
+        let parent_view = hub.view(&parent.id).unwrap();
+        assert!(
+            parent_view.entries.iter().any(|entry| entry.kind == "peer"
+                && entry.text.contains("Trajectory-review findings saved"))
+        );
+        hub.shutdown().await;
     }
 }

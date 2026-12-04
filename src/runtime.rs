@@ -24,6 +24,7 @@ mod agent_colors;
 mod context_export;
 mod context_take;
 mod input;
+mod subagents;
 use input::Input;
 mod peer_context;
 mod role_context;
@@ -623,7 +624,10 @@ impl Hub {
                 if let Some(id) = &record.engine.skill_snapshot {
                     record.engine.skills = hub.0.store.load_skills(id)?;
                 }
-                if !matches!(record.version, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11) {
+                if !matches!(
+                    record.version,
+                    1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12
+                ) {
                     bail!(
                         "Unsupported session version {}; original retained",
                         record.version
@@ -1224,6 +1228,9 @@ impl Hub {
     }
     fn prepare_record(&self, record: &mut Record) -> Result<()> {
         record.version = record.version.max(8);
+        if record.engine.subagent.is_some() {
+            record.version = record.version.max(12);
+        }
         if record.engine.has_parallel_tools() {
             // Earlier readers would drop unfinished concurrent calls on recovery.
             record.version = record.version.max(10);
@@ -2243,8 +2250,27 @@ impl Hub {
                 r.peer_restartable = Some(false);
                 Ok(r.order)
             })?;
-            if let Some(handle) = self.0.data.lock().unwrap().sessions.get(id) {
-                handle.cancel.send_replace(order);
+            let children: Vec<String> = {
+                let data = self.0.data.lock().unwrap();
+                if let Some(handle) = data.sessions.get(id) {
+                    handle.cancel.send_replace(order);
+                }
+                data.sessions
+                    .values()
+                    .filter(|handle| {
+                        !handle.record.view.archived
+                            && handle
+                                .record
+                                .engine
+                                .subagent
+                                .as_ref()
+                                .is_some_and(|scope| scope.parent_id == id)
+                    })
+                    .map(|handle| handle.record.view.id.clone())
+                    .collect()
+            };
+            for child in children {
+                self.stop(&child)?;
             }
             Ok(())
         })
@@ -2272,6 +2298,13 @@ impl Hub {
         if discarded {
             return Ok(true);
         }
+        let children: Vec<String> = {
+            let data = self.0.data.lock().unwrap();
+            data.sessions.values().filter(|handle| !handle.record.view.archived
+                && handle.record.engine.subagent.as_ref().is_some_and(|scope| scope.parent_id == id))
+                .map(|handle| handle.record.view.id.clone()).collect()
+        };
+        for child in children { self.stop(&child)?; }
         let hub = self.clone();
         let id = id.to_owned();
         // The admitted End owns finalization even if its HTTP caller disconnects.
