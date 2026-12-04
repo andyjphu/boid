@@ -56,17 +56,22 @@ impl Session {
                 );
                 let skills = &skills;
                 let warnings = &warnings;
+                let reviewer = self.subagent.is_some();
                 work.push(async move {
                     #[cfg(test)]
                     _client.test_handoff_mark("tool_dispatch");
-                    let result = match call.name.as_str() {
-                        "list_skills" => {
-                            json!({"skills":skills::catalog::list(skills),"warnings":warnings})
+                    let result = if reviewer && call.name != "read_peer_trace" {
+                        json!({"error":"This subagent cannot use that tool."})
+                    } else {
+                        match call.name.as_str() {
+                            "list_skills" => {
+                                json!({"skills":skills::catalog::list(skills),"warnings":warnings})
+                            }
+                            "read_skill" => skills::read(skills, &call.arguments),
+                            "list_agents" => hub.peers(),
+                            "read_peer_trace" => hub.read_peer_trace(id, &call.arguments),
+                            _ => tool_calls::execute(tools, &call.name, &call.arguments).await,
                         }
-                        "read_skill" => skills::read(skills, &call.arguments),
-                        "list_agents" => hub.peers(),
-                        "read_peer_trace" => hub.read_peer_trace(id, &call.arguments),
-                        _ => tool_calls::execute(tools, &call.name, &call.arguments).await,
                     };
                     #[cfg(test)]
                     _client.test_handoff_mark("tool_return");

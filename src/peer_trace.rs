@@ -70,6 +70,11 @@ impl Hub {
                     bail!("Reader session is unavailable.");
                 }
                 let target = args.to.trim();
+                if let Some(scope) = data.sessions[reader].record.engine.subagent.as_ref() {
+                    if target != scope.target_id {
+                        bail!("This subagent may read only its assigned session ID.");
+                    }
+                }
                 let handle = if let Some(handle) = data
                     .sessions
                     .get(target)
