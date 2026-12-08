@@ -25,8 +25,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
 .workspace-actions {
   position: fixed;
   top: 0;
-  left: calc(50% + .5px); /* Match the grid midpoint after its 1px left border. */
-  transform: translateX(-24px);
+  right: 0;
   z-index: 10;
   display: flex;
   height: 24px;
@@ -345,7 +344,8 @@ a { color: #b4c8dc; text-underline-offset: 3px; }
 
 /* Screen selection belongs to this browser window, alongside the shared server. */
 #screens { position: fixed; top: 0; left: 0; z-index: 10; display: flex; height: 24px;
-  max-width: calc(50% - 28px); overflow-x: auto; scrollbar-width: none; }
+  /* Reserve four action buttons and an 8px gap; long screen tabs scroll. */
+  max-width: calc(100% - 104px); overflow-x: auto; scrollbar-width: none; }
 #screens a, #screens button { display: flex; align-items: center; justify-content: center;
   flex: 0 0 auto; min-width: 24px; height: 24px; padding: 0 6px 2px; line-height: 1;
   /* The 2px bottom inset optically centers the system font glyphs. */
