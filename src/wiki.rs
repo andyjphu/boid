@@ -22,7 +22,14 @@ impl Builder {
             .create(true)
             .append(true)
             .open(root.join("wiki-builder.log"))?;
-        let child = Command::new("node")
+        // LaunchAgents use a minimal PATH, even when Node is installed for the user.
+        let user_node = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|home| home.join(".local/bin/node"));
+        let node = user_node
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| PathBuf::from("node"));
+        let child = Command::new(node)
             .arg(config.renderer.join("watch-wiki.mjs"))
             .current_dir(&config.renderer)
             .env("KB_ADDR", &config.kb)
