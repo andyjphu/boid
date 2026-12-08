@@ -1020,7 +1020,7 @@ function renderScreens() {
     if (!link) {
       link = element("a", "", id); link.dataset.screen = id;
       link.setAttribute("aria-label", `Screen ${number}`);
-      link.setAttribute('aria-description', 'Drag to reorder screens; Alt+Left/Right also reorders. Drop a pane tab here to move it.');
+      link.setAttribute('aria-description', 'Drag to reorder screens. Drop a pane tab here to move it.');
       const url = new URL(location.href); url.searchParams.set("screen", id); url.hash = "";
       link.href = url.pathname + url.search;
       link.draggable = true;
@@ -1038,14 +1038,6 @@ function renderScreens() {
         if (event.target.closest('input')) return;
         if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
         event.preventDefault(); switchScreen(number);
-      });
-      link.addEventListener('keydown', event => {
-        if (event.target !== link || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
-          || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
-        event.preventDefault();
-        const order = screenNumbers(), index = order.indexOf(number);
-        const target = order[index + (event.key === 'ArrowLeft' ? -1 : 1)];
-        if (target) reorderScreens(number, target, event.key === 'ArrowRight');
       });
       link.addEventListener('dblclick', event => {
         if (event.target.closest('input')) return;

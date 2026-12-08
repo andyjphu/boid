@@ -85,8 +85,7 @@ positions survive refresh in that browser window. Right-click either agent
 creation button to find active agents.
 Drag a pane's empty header area to move the whole pane, or drag an individual
 tab onto a screen number to move that session to another screen. Drag the top
-screen tabs to reorder them, or use Alt+Left/Right while focused on a screen tab.
-The order is shared and survives restarts; screen numbers remain stable. Tabs
+screen tabs to reorder them. The order is shared and survives restarts; screen numbers remain stable. Tabs
 with agents but none working use a muted blue color. An empty window is removed
 when leaving it; hidden agent tabs and running or starting terminals keep it open.
 At least one window remains.
