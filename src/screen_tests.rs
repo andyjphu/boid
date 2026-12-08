@@ -39,9 +39,12 @@ async fn screen_membership_filters_streams_and_survives_restart_without_changing
     ));
     assert!(hub.screen_event(&json!({"type":"closed","session_id":second.id}), Some(1)));
     let before = serde_json::to_value(hub.view(&second.id)).unwrap();
-    let named = hub.rename_screen(2, "  stuff stuff  ").unwrap();
+    let mut named = hub.rename_screen(2, "  stuff stuff  ").unwrap();
     assert_eq!(named["names"]["2"], "stuff stuff");
-    assert_eq!(hub.rename_screen(2, "stuff stuff").unwrap(), named);
+    let mut unchanged = hub.rename_screen(2, "stuff stuff").unwrap();
+    named.as_object_mut().unwrap().remove("activity_seq");
+    unchanged.as_object_mut().unwrap().remove("activity_seq");
+    assert_eq!(unchanged, named);
     assert!(hub.rename_screen(99, "missing").is_err());
     assert!(hub.rename_screen(2, "two\nlines").is_err());
     assert!(hub.rename_screen(2, &"a".repeat(81)).is_err());
@@ -55,12 +58,16 @@ async fn screen_membership_filters_streams_and_survives_restart_without_changing
     hub.terminal_upsert(json!({"id":"test","running":true,"archived":false}));
     hub.move_pane("terminal:test", 1).unwrap();
     assert_eq!(hub.add_screen().unwrap()["count"], 3); // Empty screens persist, too.
-    let saved = hub.screens();
+    let mut saved = hub.screens();
     hub.shutdown().await;
     drop(events);
     drop(hub);
     let restored = Hub::open(Client::test_client(), dir.path().into()).unwrap();
-    assert_eq!(restored.screens(), saved);
+    let mut restored_screens = restored.screens();
+    // SSE sequence is process-local; only the catalog and activity persist.
+    saved.as_object_mut().unwrap().remove("activity_seq");
+    restored_screens.as_object_mut().unwrap().remove("activity_seq");
+    assert_eq!(restored_screens, saved);
     assert_eq!(restored.screens()["names"]["2"], "stuff stuff");
     assert_eq!(restored.rename_screen(2, " ").unwrap()["names"], json!({}));
     assert_eq!(

@@ -350,7 +350,10 @@ struct Screens {
     groups_revision: u64,
     #[serde(default)]
     revision: u64,
-    // Stable IDs are never reused. Unnamed windows use visible ordinals.
+    // Display order is separate from the stable IDs used by assignments and URLs.
+    #[serde(default)]
+    order: Vec<u32>,
+    // Stable IDs are never reused. Unnamed windows display their stable IDs.
     count: u32,
     #[serde(default)]
     names: BTreeMap<u32, String>,
@@ -362,6 +365,7 @@ impl Default for Screens {
     fn default() -> Self {
         Self {
             revision: 0,
+            order: vec![1],
             groups: BTreeMap::new(),
             groups_revision: 0,
             count: 1,
@@ -372,16 +376,25 @@ impl Default for Screens {
     }
 }
 impl Screens {
+    fn live_ids(&self) -> Vec<u32> {
+        (1..=self.count)
+            .filter(|id| !self.removed.contains(id))
+            .collect()
+    }
     fn first(&self) -> u32 {
         (1..=self.count)
             .find(|id| !self.removed.contains(id))
             .expect("Screen catalog must retain one window")
     }
     fn validate_catalog(&self) -> Result<()> {
+        let live = self.live_ids();
         if self.count == 0
             || self.removed.len() >= self.count as usize
             || self.removed.iter().any(|id| *id == 0 || *id > self.count)
             || self.panes.values().any(|id| self.validate(*id).is_err())
+            || self.order.len() != live.len()
+            || self.order.iter().copied().collect::<BTreeSet<_>>()
+                != live.into_iter().collect()
         {
             bail!("Invalid screen assignments; original retained");
         }
@@ -397,6 +410,19 @@ impl Screens {
         Ok(())
     }
 }
+#[derive(Default, Serialize)]
+struct ScreenActivity {
+    total: u32,
+    working: u32,
+}
+#[derive(Debug)]
+pub struct ScreenRevisionConflict;
+impl std::fmt::Display for ScreenRevisionConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Screen catalog changed. Refresh before reordering.")
+    }
+}
+impl std::error::Error for ScreenRevisionConflict {}
 struct Data {
     api_program: Value,
     screens: Screens,
@@ -569,6 +595,10 @@ impl Hub {
             }
             let (run_marker, unclean) = recovery::RunMarker::start(&store)?;
             let mut screens: Screens = store.load_screens()?;
+            // Legacy screens.json did not record a display order.
+            if screens.order.is_empty() {
+                screens.order = screens.live_ids();
+            }
             screens.validate_catalog()?;
             Self::validate_groups(&mut screens, client.auth.as_deref())?;
             store.save_screens(&screens)?;
@@ -1004,8 +1034,58 @@ impl Hub {
     pub fn subscribe_history(&self, recent: bool) -> (Value, broadcast::Receiver<Value>) {
         self.subscribe_screen(recent, None)
     }
+    fn screen_activity(data: &Data) -> BTreeMap<u32, ScreenActivity> {
+        let mut activity: BTreeMap<_, _> = data
+            .screens
+            .order
+            .iter()
+            .map(|id| (*id, ScreenActivity::default()))
+            .collect();
+        for handle in data.sessions.values().filter(|h| !h.record.view.archived) {
+            let view = &handle.record.view;
+            let screen = data.screens.screen(&format!("agent:{}", view.id));
+            if let Some(counts) = activity.get_mut(&screen) {
+                counts.total += 1;
+                if view.status == "working" {
+                    counts.working += 1;
+                }
+            }
+        }
+        activity
+    }
+    fn screens_value(data: &Data) -> Value {
+        let mut value = json!(data.screens);
+        value["activity"] = json!(Self::screen_activity(data));
+        value["activity_seq"] = json!(data.seq);
+        value
+    }
     pub fn screens(&self) -> Value {
-        crate::blocking::run(|| json!(self.0.data.lock().unwrap().screens))
+        crate::blocking::run(|| Self::screens_value(&self.0.data.lock().unwrap()))
+    }
+    pub fn reorder_screens(&self, order: Vec<u32>, revision: u64) -> Result<Value> {
+        crate::blocking::run(|| {
+            let mut data = self.0.data.lock().unwrap();
+            if revision != data.screens.revision {
+                return Err(ScreenRevisionConflict.into());
+            }
+            if order.len() != data.screens.order.len()
+                || order.iter().copied().collect::<BTreeSet<_>>()
+                    != data.screens.live_ids().into_iter().collect()
+            {
+                bail!("Screen order must contain every open screen exactly once.");
+            }
+            if order == data.screens.order {
+                return Ok(Self::screens_value(&data));
+            }
+            let mut next = data.screens.clone();
+            next.order = order;
+            next.revision += 1;
+            self.0.store.save_screens(&next)?;
+            data.screens = next;
+            let result = Self::screens_value(&data);
+            self.emit(&mut data, json!({"type":"screens","screens":result}));
+            Ok(result)
+        })
     }
     pub fn add_screen(&self) -> Result<Value> {
         crate::blocking::run(|| {
@@ -1013,9 +1093,10 @@ impl Hub {
             let mut next = data.screens.clone();
             next.revision += 1;
             next.count = next.count.checked_add(1).context("Screen limit reached")?;
+            next.order.push(next.count);
             self.0.store.save_screens(&next)?;
             data.screens = next;
-            let result = json!(data.screens);
+            let result = Self::screens_value(&data);
             self.emit(&mut data, json!({"type":"screens", "screens":result}));
             Ok(result)
         })
@@ -1099,7 +1180,7 @@ impl Hub {
             next.groups_revision += 1;
             self.0.store.save_screens(&next)?;
             data.screens = next;
-            let mut result = json!(data.screens);
+            let mut result = Self::screens_value(&data);
             result["pane_groups"] = self.groups_changed(&mut data);
             result["moved_pane"] = json!(key);
             self.emit(&mut data, json!({"type":"screens", "screens":result}));
@@ -1161,7 +1242,7 @@ impl Hub {
                 .filter(|h| !h.record.view.archived)
                 .map(|h| h.record.view.id.clone())
                 .collect();
-            let screens = data.screens.clone();
+            let screens = Self::screens_value(&data);
             let groups = Self::pane_groups_value(&data);
             let terminals: Vec<_> = data.terminal_summaries.values().cloned().collect();
             drop(data);
@@ -1206,7 +1287,11 @@ impl Hub {
                 }
             }
         }
+        let activity_changed = matches!(event["type"].as_str(), Some("session" | "status" | "closed"));
         let _ = self.0.events.send(event);
+        if activity_changed {
+            self.emit(data, json!({"type":"screen_activity", "activity":Self::screen_activity(data)}));
+        }
     }
     pub fn terminal_upsert(&self, summary: Value) {
         crate::blocking::run(|| {
@@ -4468,6 +4553,10 @@ mod tests {
         hub.entry(&view.id, "assistant", "retained fixture work");
         hub.status(&view.id, "working");
         let (_, mut events) = hub.subscribe();
+        let next_status = |events: &mut broadcast::Receiver<Value>| loop {
+            let event = events.try_recv().unwrap();
+            if event["type"] == "status" { break event; }
+        };
         let before = {
             let data = hub.0.data.lock().unwrap();
             (data.seq, data.sessions[&view.id].record.journal_seq)
@@ -4492,24 +4581,23 @@ mod tests {
             .unwrap()
             .as_millis() as u64;
         assert!((now + 325_000..=after + 325_000).contains(&deadline));
-        let event = events.try_recv().unwrap();
+        let event = next_status(&mut events);
         assert_eq!(event["type"], "status");
         assert_eq!(event["retry_at_ms"], deadline);
         let (snapshot, _) = hub.subscribe();
         assert_eq!(snapshot["sessions"][0]["retry_at_ms"], deadline);
         hub.retry_wait(&view.id, None);
-        assert!(events.try_recv().unwrap()["retry_at_ms"].is_null());
+        assert!(next_status(&mut events)["retry_at_ms"].is_null());
         assert!(hub.view(&view.id).unwrap().retry_at_ms.is_none());
         hub.retry_wait(&view.id, Some(325_000));
-        let _ = events.try_recv().unwrap();
+        let _ = next_status(&mut events);
         hub.status(&view.id, "stopped");
-        assert!(events.try_recv().unwrap()["retry_at_ms"].is_null());
+        assert!(next_status(&mut events)["retry_at_ms"].is_null());
         assert!(hub.view(&view.id).unwrap().retry_at_ms.is_none());
         hub.retry_wait(&view.id, Some(325_000));
-        assert!(
-            events.try_recv().is_err(),
-            "stopped session cannot acquire a wait deadline"
-        );
+        while let Ok(event) = events.try_recv() {
+            assert_ne!(event["type"], "status", "stopped session cannot acquire a wait deadline");
+        }
         hub.shutdown().await;
     }
 

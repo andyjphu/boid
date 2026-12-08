@@ -169,6 +169,7 @@ async fn serve_configured(
             delete(remove_screen).patch(rename_screen),
         )
         .route("/api/screens/move", post(move_pane))
+        .route("/api/screens/reorder", post(reorder_screens))
         .route("/api/accounts", get(accounts))
         .route("/api/accounts/sign-in", post(account_sign_in))
         .route("/api/accounts/select", post(account_select))
@@ -422,6 +423,31 @@ async fn move_pane(State(app): State<App>, Json(input): Json<MovePane>) -> ApiRe
         .map_err(invalid)?
         .map(Json)
         .map_err(invalid)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReorderScreens {
+    order: Vec<u32>,
+    revision: u64,
+}
+async fn reorder_screens(
+    State(app): State<App>,
+    Json(input): Json<ReorderScreens>,
+) -> ApiResult<Json<Value>> {
+    tokio::task::spawn_blocking(move || app.hub.reorder_screens(input.order, input.revision))
+        .await
+        .map_err(invalid)?
+        .map(Json)
+        .map_err(|error| {
+            if error.is::<crate::runtime::ScreenRevisionConflict>() {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error":error.to_string(),"code":"screens_changed"})),
+                )
+            } else {
+                invalid(error)
+            }
+        })
 }
 async fn config(State(app): State<App>) -> Json<Value> {
     Json(app.hub.config())

@@ -18,7 +18,7 @@ impl Hub {
                 .unwrap_or("")
                 == name
             {
-                return Ok(json!(data.screens));
+                return Ok(Self::screens_value(&data));
             }
             let mut next = data.screens.clone();
             if name.is_empty() {
@@ -29,7 +29,7 @@ impl Hub {
             next.revision += 1;
             self.0.store.save_screens(&next)?;
             data.screens = next;
-            let result = json!(data.screens);
+            let result = Self::screens_value(&data);
             self.emit(&mut data, json!({"type":"screens","screens":result}));
             Ok(result)
         })
@@ -45,7 +45,7 @@ impl Hub {
             if data.screens.removed.contains(&screen)
                 || data.screens.count as usize - data.screens.removed.len() == 1
             {
-                return Ok(json!(data.screens));
+                return Ok(Self::screens_value(&data));
             }
             let agents = data.sessions.values().any(|handle| {
                 !handle.record.view.archived
@@ -64,10 +64,11 @@ impl Hub {
                 .iter()
                 .any(|id| data.screens.screen(&format!("terminal:{id}")) == screen);
             if agents || terminals || creating {
-                return Ok(json!(data.screens));
+                return Ok(Self::screens_value(&data));
             }
             let mut next = data.screens.clone();
             next.removed.insert(screen);
+            next.order.retain(|id| *id != screen);
             next.names.remove(&screen);
             next.panes.retain(|_, assigned| *assigned != screen);
             let groups_before = next.groups.len();
@@ -82,7 +83,7 @@ impl Hub {
             if groups_changed {
                 self.groups_changed(&mut data);
             }
-            let result = json!(data.screens);
+            let result = Self::screens_value(&data);
             self.emit(&mut data, json!({"type":"screens","screens":result}));
             Ok(result)
         })
@@ -142,7 +143,11 @@ mod tests {
         drop(events);
         drop(hub);
         let restored = Hub::open(Client::test_client(), state.path().into()).unwrap();
-        assert_eq!(restored.screens(), catalog);
+        let mut after_restart = restored.screens();
+        after_restart.as_object_mut().unwrap().remove("activity_seq");
+        let mut before_restart = catalog;
+        before_restart.as_object_mut().unwrap().remove("activity_seq");
+        assert_eq!(after_restart, before_restart);
         let fresh = restored.create(input()).unwrap();
         assert_eq!(
             restored
@@ -233,6 +238,80 @@ mod tests {
             }
         }
         hub.cancel_terminal_creation("race-terminal");
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn screen_order_survives_restart_removal_and_legacy_catalog() {
+        let state = tempfile::tempdir().unwrap();
+        let hub = Hub::open(Client::test_client(), state.path().into()).unwrap();
+        hub.add_screen().unwrap();
+        hub.add_screen().unwrap();
+        let implicit = hub.create(input()).unwrap();
+        let before = hub.screens()["revision"].as_u64().unwrap();
+        assert!(hub.reorder_screens(vec![3, 3, 1], before).is_err());
+        assert!(hub.reorder_screens(vec![3, 1], before).is_err());
+        assert!(hub.reorder_screens(vec![3, 1, 4], before).is_err());
+        let reordered = hub.reorder_screens(vec![3, 1, 2], before).unwrap();
+        assert_eq!(reordered["order"], json!([3, 1, 2]));
+        assert_eq!(
+            hub.subscribe_screen(true, Some(1)).0["sessions"][0]["id"],
+            implicit.id
+        );
+        assert_eq!(hub.screens()["activity"]["1"]["total"], 1);
+        assert!(hub.reorder_screens(vec![1, 2, 3], before)
+            .unwrap_err()
+            .is::<ScreenRevisionConflict>());
+        hub.close(&implicit.id).await.unwrap();
+        let removed = hub.remove_empty_screen(1).unwrap();
+        assert_eq!(removed["order"], json!([3, 2]));
+        assert_eq!(removed["activity"]["3"], json!({"total":0,"working":0}));
+        hub.shutdown().await;
+        drop(hub);
+        let restored = Hub::open(Client::test_client(), state.path().into()).unwrap();
+        assert_eq!(restored.screens()["order"], json!([3, 2]));
+        let fresh = restored.create(input()).unwrap();
+        assert_eq!(
+            restored.subscribe_screen(true, Some(2)).0["sessions"][0]["id"],
+            fresh.id
+        );
+        restored.shutdown().await;
+        drop(restored);
+        let path = state.path().join("screens.json");
+        let mut legacy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        legacy.as_object_mut().unwrap().remove("order");
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let migrated = Hub::open(Client::test_client(), state.path().into()).unwrap();
+        assert_eq!(migrated.screens()["order"], json!([2, 3]));
+        assert_eq!(migrated.screens()["count"], 3);
+        migrated.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn activity_is_global_and_tracks_offscreen_status_and_movement() {
+        let hub = Hub::new(Client::test_client()).unwrap();
+        hub.add_screen().unwrap();
+        let first = hub.create_on_screen(input(), 1).unwrap();
+        let second = hub.create_on_screen(input(), 2).unwrap();
+        let (snapshot, mut events) = hub.subscribe_screen(true, Some(2));
+        assert_eq!(snapshot["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["sessions"][0]["id"], second.id);
+        assert_eq!(snapshot["screens"]["activity"]["1"]["total"], 1);
+        hub.status(&first.id, "working");
+        let status = events.try_recv().unwrap();
+        assert_eq!(status["type"], "status");
+        assert!(!hub.screen_event(&status, Some(2)));
+        let activity = events.try_recv().unwrap();
+        assert_eq!(activity["type"], "screen_activity");
+        assert!(hub.screen_event(&activity, Some(2)));
+        assert_eq!(activity["activity"]["1"], json!({"total":1,"working":1}));
+        let moved = hub.move_pane(&format!("agent:{}", first.id), 2).unwrap();
+        assert_eq!(moved["activity"]["1"], json!({"total":0,"working":0}));
+        assert_eq!(moved["activity"]["2"], json!({"total":2,"working":1}));
+        hub.status(&first.id, "idle");
+        assert_eq!(hub.screens()["activity"]["2"], json!({"total":2,"working":0}));
+        hub.close(&first.id).await.unwrap();
+        assert_eq!(hub.screens()["activity"]["2"], json!({"total":1,"working":0}));
         hub.shutdown().await;
     }
 }
