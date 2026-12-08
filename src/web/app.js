@@ -904,6 +904,12 @@ function makeCredentialPanel(host, actions) {
 
 const screensNav = document.querySelector("#screens");
 const addScreenButton = document.querySelector("#add-screen");
+screensNav.addEventListener('dragover', event => {
+  if (screenDrag === null || !event.dataTransfer.types.includes('application/x-boid-screen')) return;
+  const box = screensNav.getBoundingClientRect();
+  if (event.clientX < box.left + 24) screensNav.scrollLeft -= 20;
+  else if (event.clientX > box.right - 24) screensNav.scrollLeft += 20;
+});
 const activeScreenKey = `boid:screen:${location.origin}`;
 function screenNumbers() {
   const removed = new Set(screenCatalog.removed || []);
@@ -1045,9 +1051,9 @@ function renderScreens() {
       });
       link.addEventListener("dragover", event => {
         if (screenDrag && event.dataTransfer.types.includes('application/x-boid-screen')) {
+          for (const other of screensNav.querySelectorAll('a[data-screen-drop]')) delete other.dataset.screenDrop;
           if (screenDrag === number) return;
           event.preventDefault(); event.dataTransfer.dropEffect = 'move';
-          for (const other of screensNav.querySelectorAll('a[data-screen-drop]')) delete other.dataset.screenDrop;
           const box = link.getBoundingClientRect();
           link.dataset.screenDrop = event.clientX < box.left + box.width / 2 ? 'before' : 'after';
           return;
@@ -1064,7 +1070,8 @@ function renderScreens() {
       link.addEventListener("drop", async event => {
         if (screenDrag && event.dataTransfer.types.includes('application/x-boid-screen')) {
           event.preventDefault(); event.stopPropagation();
-          const source = screenDrag, after = link.dataset.screenDrop === 'after';
+          const box = link.getBoundingClientRect();
+          const source = screenDrag, after = event.clientX >= box.left + box.width / 2;
           finishScreenDrag();
           suppressScreenClickUntil = Date.now() + 500;
           await reorderScreens(source, number, after);
@@ -1094,12 +1101,14 @@ function renderScreens() {
     if (number === activeScreen) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
+  const scrollLeft = screensNav.scrollLeft;
   let next = addScreenButton;
   for (const number of screenNumbers().reverse()) {
     const link = screensNav.querySelector(`[data-screen="${number}"]`);
     if (link.nextElementSibling !== next) screensNav.insertBefore(link, next);
     next = link;
   }
+  screensNav.scrollLeft = scrollLeft;
   for (const link of screensNav.querySelectorAll("a")) if (!wanted.has(link.dataset.screen)) link.remove();
 }
 function receiveScreens(value, reconcile = true) {

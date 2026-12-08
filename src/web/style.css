@@ -361,7 +361,7 @@ a { color: #b4c8dc; text-underline-offset: 3px; }
 #screens a[data-screen] { cursor: grab; }
 #screens a.screen-dragging { cursor: grabbing; opacity: .65; }
 #screens a[data-screen-drop] { position: relative; }
-#screens a[data-screen-drop]::after { content: ""; position: absolute; top: 1px; bottom: 1px; width: 3px; background: #b5d5f0; pointer-events: none; }
+#screens a[data-screen-drop]::after { content: ""; position: absolute; top: 1px; bottom: 1px; width: 3px; background: #8bafd0; pointer-events: none; }
 #screens a[data-screen-drop="before"]::after { left: 0; }
 #screens a[data-screen-drop="after"]::after { right: 0; }
 #screens a:focus-visible { outline: 1px solid #777; outline-offset: -2px; }
