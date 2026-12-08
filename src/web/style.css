@@ -353,8 +353,17 @@ a { color: #b4c8dc; text-underline-offset: 3px; }
   border-radius: 0; background: #181818; }
 #screens #add-screen { padding-bottom: 4px; } /* The + glyph sits 1px below the digits. */
 #screens a[aria-current="page"] { color: #ddd; background: #292929; }
+#screens a[data-no-working] { color: #b6c8d6; background: #26313b; }
+#screens a[data-no-working][aria-current="page"] { color: #e0ebf3; background: #354756; }
 #screens a:hover, #screens button:hover, #screens a.drop-target { color: #fff; background: #373737; }
-#screens a.drop-target { color: #101820; background: #8bafd0; box-shadow: inset 0 0 0 2px #d8eaff; }
+#screens a[data-no-working]:hover { color: #fff; background: #475968; }
+#screens a.drop-target, #screens a[data-no-working].drop-target:hover { color: #101820; background: #8bafd0; box-shadow: inset 0 0 0 2px #d8eaff; }
+#screens a[data-screen] { cursor: grab; }
+#screens a.screen-dragging { cursor: grabbing; opacity: .65; }
+#screens a[data-screen-drop] { position: relative; }
+#screens a[data-screen-drop]::after { content: ""; position: absolute; top: 1px; bottom: 1px; width: 3px; background: #8bafd0; pointer-events: none; }
+#screens a[data-screen-drop="before"]::after { left: 0; }
+#screens a[data-screen-drop="after"]::after { right: 0; }
 #screens a:focus-visible { outline: 1px solid #777; outline-offset: -2px; }
 #screens a { display: block; align-content: center; max-width: 26ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #screens a.editing { padding: 0 3px; }

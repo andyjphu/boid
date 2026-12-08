@@ -904,18 +904,64 @@ function makeCredentialPanel(host, actions) {
 
 const screensNav = document.querySelector("#screens");
 const addScreenButton = document.querySelector("#add-screen");
+screensNav.addEventListener('dragover', event => {
+  if (screenDrag === null || !event.dataTransfer.types.includes('application/x-boid-screen')) return;
+  const box = screensNav.getBoundingClientRect();
+  if (event.clientX < box.left + 24) screensNav.scrollLeft -= 20;
+  else if (event.clientX > box.right - 24) screensNav.scrollLeft += 20;
+});
 const activeScreenKey = `boid:screen:${location.origin}`;
 function screenNumbers() {
   const removed = new Set(screenCatalog.removed || []);
-  return Array.from({ length: screenCatalog.count }, (_, index) => index + 1).filter(number => !removed.has(number));
+  const live = Array.from({ length: screenCatalog.count }, (_, index) => index + 1).filter(number => !removed.has(number));
+  const ordered = (screenCatalog.order || []).filter(number => live.includes(number));
+  return [...new Set([...ordered, ...live])];
 }
 function screenExists(number) {
   return Number.isInteger(number) && number > 0 && number <= screenCatalog.count && !(screenCatalog.removed || []).includes(number);
 }
 function firstScreen() { return screenNumbers()[0] || 1; }
-function paneScreen(key) { return screenCatalog.panes[key] || firstScreen(); }
+function smallestScreen(catalog) {
+  const removed = new Set(catalog.removed || []);
+  for (let number = 1; number <= catalog.count; number++) if (!removed.has(number)) return number;
+  return 1;
+}
+function catalogPaneScreen(catalog, key) { return catalog.panes[key] ?? smallestScreen(catalog); }
+function paneScreen(key) { return catalogPaneScreen(screenCatalog, key); }
 const screenCreations = new Map();
 const screenRemovals = new Set();
+let screenDrag = null;
+let suppressScreenClickUntil = 0;
+let screenReorderPending = false;
+function finishScreenDrag() {
+  if (screenDrag !== null) suppressScreenClickUntil = Date.now() + 300;
+  screenDrag = null;
+  for (const link of screensNav.querySelectorAll('a[data-screen]')) {
+    delete link.dataset.screenDrop;
+    link.classList.remove('screen-dragging');
+  }
+}
+async function reorderScreens(source, target, after) {
+  if (screenReorderPending || !screenExists(source) || !screenExists(target) || source === target) return;
+  const previous = screenNumbers();
+  const order = previous.filter(number => number !== source);
+  order.splice(order.indexOf(target) + (after ? 1 : 0), 0, source);
+  if (order.every((number, index) => number === previous[index])) return;
+  const focused = document.activeElement === screensNav.querySelector(`[data-screen="${source}"]`)
+    ? document.activeElement : null;
+  screenReorderPending = true;
+  try {
+    receiveScreens(await request('/api/screens/reorder', 'POST', { order, revision: screenCatalog.revision }));
+  } catch (error) {
+    if (error.status === 409) {
+      try { receiveScreens(await request('/api/screens')); }
+      catch (refreshError) { showError(workspaceError, refreshError); }
+    } else showError(workspaceError, error);
+  } finally {
+    screenReorderPending = false;
+    if (focused?.isConnected && document.activeElement === document.body) focused.focus({ preventScroll: true });
+  }
+}
 function beginScreenCreation(number) { screenCreations.set(number, (screenCreations.get(number) || 0) + 1); }
 function endScreenCreation(number) {
   const remaining = (screenCreations.get(number) || 1) - 1;
@@ -930,7 +976,7 @@ async function pruneEmptyScreen(number) {
   finally { screenRemovals.delete(number); }
 }
 function screenLabel(number) {
-  return screenCatalog.names?.[number] || String(screenNumbers().indexOf(number) + 1);
+  return screenCatalog.names?.[number] || String(number);
 }
 function editScreenName(link, number) {
   if (link.querySelector('input') || !screenExists(number)) return;
@@ -955,6 +1001,7 @@ function editScreenName(link, number) {
     } catch (error) { showError(workspaceError, error); }
     finally {
       link.classList.remove('editing');
+      link.draggable = true;
       link.setAttribute('href', href);
       link.textContent = screenLabel(number);
       if (focus && link.isConnected && (document.activeElement === document.body || document.activeElement === input)) link.focus({ preventScroll: true });
@@ -968,21 +1015,32 @@ function editScreenName(link, number) {
     }
   });
   input.addEventListener('blur', () => finish(true));
-  link.removeAttribute('href'); link.classList.add('editing'); link.replaceChildren(input);
+  link.removeAttribute('href'); link.draggable = false; link.classList.add('editing'); link.replaceChildren(input);
   input.focus({ preventScroll: true }); input.select();
 }
 function renderScreens() {
   const wanted = new Set();
-  for (const [index, number] of screenNumbers().entries()) {
+  for (const number of screenNumbers()) {
     const id = String(number); wanted.add(id);
     let link = screensNav.querySelector(`[data-screen="${number}"]`);
     if (!link) {
       link = element("a", "", id); link.dataset.screen = id;
       link.setAttribute("aria-label", `Screen ${number}`);
-      link.setAttribute('aria-description', 'Drag a pane tab here to move it');
+      link.setAttribute('aria-description', 'Drag to reorder screens. Drop a pane tab here to move it.');
       const url = new URL(location.href); url.searchParams.set("screen", id); url.hash = "";
       link.href = url.pathname + url.search;
+      link.draggable = true;
+      link.addEventListener('dragstart', event => {
+        if (link.classList.contains('editing') || screenReorderPending) { event.preventDefault(); return; }
+        finishPaneDrag(); finishScreenDrag();
+        screenDrag = number;
+        link.classList.add('screen-dragging');
+        event.dataTransfer.setData('application/x-boid-screen', id);
+        event.dataTransfer.effectAllowed = 'move';
+      });
+      link.addEventListener('dragend', finishScreenDrag);
       link.addEventListener("click", event => {
+        if (Date.now() < suppressScreenClickUntil) { event.preventDefault(); return; }
         if (event.target.closest('input')) return;
         if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
         event.preventDefault(); switchScreen(number);
@@ -992,15 +1050,38 @@ function renderScreens() {
         event.preventDefault(); editScreenName(link, number);
       });
       link.addEventListener("dragover", event => {
+        if (screenDrag && event.dataTransfer.types.includes('application/x-boid-screen')) {
+          for (const other of screensNav.querySelectorAll('a[data-screen-drop]')) delete other.dataset.screenDrop;
+          if (screenDrag === number) return;
+          event.preventDefault(); event.dataTransfer.dropEffect = 'move';
+          const box = link.getBoundingClientRect();
+          link.dataset.screenDrop = event.clientX < box.left + box.width / 2 ? 'before' : 'after';
+          return;
+        }
         if (!event.dataTransfer.types.includes("application/x-boid-pane") || paneDrag?.screen === number) return;
         event.preventDefault(); event.dataTransfer.dropEffect = "move"; link.classList.add("drop-target");
       });
-      link.addEventListener("dragleave", () => link.classList.remove("drop-target"));
+      link.addEventListener("dragleave", event => {
+        if (!link.contains(event.relatedTarget)) {
+          link.classList.remove('drop-target');
+          delete link.dataset.screenDrop;
+        }
+      });
       link.addEventListener("drop", async event => {
-        event.preventDefault(); event.stopPropagation();
+        if (screenDrag && event.dataTransfer.types.includes('application/x-boid-screen')) {
+          event.preventDefault(); event.stopPropagation();
+          const box = link.getBoundingClientRect();
+          const source = screenDrag, after = event.clientX >= box.left + box.width / 2;
+          finishScreenDrag();
+          suppressScreenClickUntil = Date.now() + 500;
+          await reorderScreens(source, number, after);
+          return;
+        }
         const pane = event.dataTransfer.getData("application/x-boid-pane");
+        if (!pane) return;
+        event.preventDefault(); event.stopPropagation();
         finishPaneDrag();
-        if (!pane || paneScreen(pane) === number) return;
+        if (paneScreen(pane) === number) return;
         try {
           const result = await request("/api/screens/move", "POST", { pane, screen: number });
           receiveScreens(result); if (result.pane_groups) receivePaneGroups(result.pane_groups);
@@ -1010,19 +1091,36 @@ function renderScreens() {
       screensNav.insertBefore(link, addScreenButton);
     }
     if (!link.querySelector('input')) link.textContent = screenLabel(number);
-    link.setAttribute("aria-label", screenCatalog.names?.[number] || `Screen ${index + 1}`);
+    const label = screenCatalog.names?.[number] || `Screen ${number}`;
+    const activity = screenCatalog.activity?.[id];
+    const noWorking = activity?.total > 0 && activity.working === 0;
+    link.toggleAttribute('data-no-working', noWorking);
+    link.setAttribute('aria-label', noWorking ? `${label}, ${activity.total} agents, none working` : label);
+    if (noWorking) link.title = `${activity.total} agent${activity.total === 1 ? '' : 's'}; none working`;
+    else link.removeAttribute('title');
     if (number === activeScreen) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
+  const scrollLeft = screensNav.scrollLeft;
+  let next = addScreenButton;
+  for (const number of screenNumbers().reverse()) {
+    const link = screensNav.querySelector(`[data-screen="${number}"]`);
+    if (link.nextElementSibling !== next) screensNav.insertBefore(link, next);
+    next = link;
+  }
+  screensNav.scrollLeft = scrollLeft;
   for (const link of screensNav.querySelectorAll("a")) if (!wanted.has(link.dataset.screen)) link.remove();
 }
 function receiveScreens(value, reconcile = true) {
   if (!Number.isInteger(value?.count) || value.count < 1 || !value.panes || Array.isArray(value.panes)) return;
   if ((value.revision || 0) < (screenCatalog.revision || 0)) return;
   const previous = screenCatalog;
+  if ((value.activity_seq ?? -1) < (previous.activity_seq ?? -1)) {
+    value = { ...value, activity: previous.activity, activity_seq: previous.activity_seq };
+  }
   // A reconnect may skip the move event. Recover incoming moves from the catalog too.
   const incoming = new Set(catalogReady ? Object.keys(value.panes).filter(key =>
-    (previous.panes[key] || 1) !== (value.panes[key] || 1)) : []);
+    catalogPaneScreen(previous, key) !== catalogPaneScreen(value, key)) : []);
   if (value.moved_pane && (value.revision || 0) > (previous.revision || 0)) incoming.add(value.moved_pane);
   for (const moved of incoming) {
     const destination = value.panes[moved];
@@ -1043,8 +1141,8 @@ function receiveScreens(value, reconcile = true) {
   }
   if (reconcile && catalogReady) {
     const changed = new Set([...Object.keys(previous.panes), ...Object.keys(value.panes)]);
-    if ([...changed].some(key => (previous.panes[key] || 1) !== paneScreen(key)
-      && [(previous.panes[key] || 1), paneScreen(key)].includes(activeScreen))) {
+    if ([...changed].some(key => catalogPaneScreen(previous, key) !== paneScreen(key)
+      && [catalogPaneScreen(previous, key), paneScreen(key)].includes(activeScreen))) {
       rememberPaneOrder(); startEvents();
     }
   }
@@ -1270,13 +1368,17 @@ workspace.addEventListener("drop", event => {
   finishPaneDrag();
   reorderPane(source, target.pane.dataset.paneKey, target.after);
 });
-document.addEventListener("dragend", finishPaneDrag);
+document.addEventListener("dragend", () => { finishPaneDrag(); finishScreenDrag(); });
 document.addEventListener("keydown", event => {
+  if (event.key === 'Escape' && screenDrag !== null) {
+    event.preventDefault(); event.stopImmediatePropagation(); finishScreenDrag();
+    return;
+  }
   if (event.key === "Escape" && paneDrag) {
     event.preventDefault(); event.stopImmediatePropagation(); finishPaneDrag();
   }
 }, true);
-window.addEventListener("blur", finishPaneDrag);
+window.addEventListener("blur", () => { finishPaneDrag(); finishScreenDrag(); });
 
 function disableTextAssistance(input) {
   for (const [name, value] of Object.entries({
@@ -3427,6 +3529,8 @@ function startEvents() {
       const message = JSON.parse(event.data);
       if (message.type === "snapshot") {
         lastSequence = message.seq;
+        // Sequence numbers restart with the server; the new snapshot is authoritative.
+        screenCatalog.activity_seq = -1;
         receiveScreens({ ...message.screens, pane_groups: message.pane_groups }, false);
         if (!screenExists(activeScreen)) { switchScreen(firstScreen(), { prune: false }); return; }
         if (message.pane_groups) receivePaneGroups(message.pane_groups, false);
@@ -3445,6 +3549,13 @@ function startEvents() {
       if (message.type === "closed") sessionLifecycle.set(String(message.session_id), { open: false, revision });
       if (["session", "closed", "status", "name"].includes(message.type)) refreshChoices();
       if (message.type === "screens") { receiveScreens(message.screens); return; }
+      if (message.type === 'screen_activity') {
+        if (message.seq <= (screenCatalog.activity_seq ?? -1)) return;
+        screenCatalog.activity = message.activity;
+        screenCatalog.activity_seq = message.seq;
+        renderScreens();
+        return;
+      }
       if (message.type === "session") {
         const key = `agent:${message.session.id}`;
         if (message.session.screen) screenCatalog.panes[key] = message.session.screen;
