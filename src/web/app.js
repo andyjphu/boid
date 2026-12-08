@@ -1093,10 +1093,19 @@ function renderScreens() {
     if (!link.querySelector('input')) link.textContent = screenLabel(number);
     const label = screenCatalog.names?.[number] || `Screen ${number}`;
     const activity = screenCatalog.activity?.[id];
-    const noWorking = activity?.total > 0 && activity.working === 0;
-    link.toggleAttribute('data-no-working', noWorking);
-    link.setAttribute('aria-label', noWorking ? `${label}, ${activity.total} agents, none working` : label);
-    if (noWorking) link.title = `${activity.total} agent${activity.total === 1 ? '' : 's'}; none working`;
+    const total = activity?.total, working = activity?.working;
+    const valid = Number.isInteger(total) && total >= 0 && Number.isInteger(working)
+      && working >= 0 && working <= total;
+    const state = !valid ? null : total === 0 ? 'empty' : working === 0 ? 'none'
+      : working === total ? 'all' : 'some';
+    if (state && state !== 'empty') link.dataset.activity = state;
+    else delete link.dataset.activity;
+    const detail = state === 'all' ? total === 1 ? '1 agent working' : `all ${total} agents working`
+      : state === 'some' ? `${working} of ${total} agents working`
+      : state === 'none' ? `${total} agent${total === 1 ? '' : 's'}, none working`
+      : state === 'empty' ? 'no agents' : null;
+    link.setAttribute('aria-label', detail ? `${label}, ${detail}` : label);
+    if (detail) link.title = `${label}: ${detail}`;
     else link.removeAttribute('title');
     if (number === activeScreen) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
