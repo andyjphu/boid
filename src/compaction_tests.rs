@@ -183,6 +183,101 @@ async fn auto_compaction_threshold_idle_turn_and_persistent_preference() {
     hub.shutdown().await;
 }
 
+#[test]
+fn migration_counts_processed_off_despite_interleaved_queued_input() {
+    let entries: Vec<Entry> = serde_json::from_value(json!([
+        {"id":"1","kind":"user","text":"/auto-oai-compact-mini off","input_batch":1},
+        {"id":"2","kind":"user","text":"another queued message"},
+        {"id":"3","kind":"notice","text":"Automatic compaction is off."}
+    ])).unwrap();
+    assert!(has_prior_compaction_setting(&entries));
+    let rejected: Vec<Entry> = serde_json::from_value(json!([
+        {"id":"4","kind":"user","text":"/auto-oai-compact-mini off"},
+        {"id":"5","kind":"notice","text":"Automatic compaction is off."}
+    ])).unwrap();
+    assert!(!has_prior_compaction_setting(&rejected));
+    let unavailable: Vec<Entry> = serde_json::from_value(json!([
+        {"id":"6","kind":"user","text":"/auto-oai-compact-mini on","input_batch":1},
+        {"id":"7","kind":"notice","text":"Automatic OpenAI compaction is unavailable on subscription credentials. No change or API-key request was made."},
+        {"id":"8","kind":"user","text":"/auto-oai-compact-mini","input_batch":2},
+        {"id":"9","kind":"notice","text":"Automatic OpenAI compaction is unavailable on subscription credentials. No change or API-key request was made."}
+    ])).unwrap();
+    assert!(!has_prior_compaction_setting(&unavailable));
+}
+
+#[tokio::test]
+async fn legacy_default_and_explicit_off_migrate_once_and_persist() {
+    let mock = Mock::new().await;
+    let state = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let hub = Hub::open(
+        Client::test_client_at(mock.endpoint.clone()),
+        state.path().into(),
+    )
+    .unwrap();
+    let untouched = create(&hub, work.path(), "");
+    assert_eq!(engine(&hub, &untouched.id)["auto_oai_compact_mini"], true);
+    assert_eq!(
+        engine(&hub, &untouched.id)["auto_compact_preference_set"],
+        false
+    );
+    hub.message(&untouched.id, "/reload".into()).unwrap();
+    idle(&hub, &untouched.id, "idle").await;
+    let off = create(&hub, work.path(), "/auto-oai-compact-mini off");
+    idle(&hub, &off.id, "idle").await;
+    hub.shutdown().await;
+    drop(hub);
+    // Simulate persisted records from before the preference marker existed.
+    for id in [&untouched.id, &off.id] {
+        let path = state.path().join("sessions").join(format!("{id}.json"));
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        saved["engine"]
+            .as_object_mut()
+            .unwrap()
+            .remove("auto_compact_preference_set");
+        saved["engine"]["auto_oai_compact"] = json!(false);
+        saved["engine"]["auto_oai_compact_mini"] = json!(false);
+        std::fs::write(path, saved.to_string()).unwrap();
+    }
+    let hub = Hub::open(
+        Client::test_client_at(mock.endpoint.clone()),
+        state.path().into(),
+    )
+    .unwrap();
+    assert_eq!(engine(&hub, &untouched.id)["auto_oai_compact_mini"], true);
+    assert_eq!(
+        engine(&hub, &untouched.id)["auto_compact_preference_set"],
+        false
+    );
+    assert_eq!(engine(&hub, &off.id)["auto_oai_compact_mini"], false);
+    assert_eq!(engine(&hub, &off.id)["auto_compact_preference_set"], true);
+    hub.shutdown().await;
+    drop(hub);
+    let hub = Hub::open(
+        Client::test_client_at(mock.endpoint.clone()),
+        state.path().into(),
+    ).unwrap();
+    assert_eq!(engine(&hub, &untouched.id)["auto_oai_compact_mini"], true);
+    assert_eq!(engine(&hub, &untouched.id)["auto_compact_preference_set"], false);
+    hub.message(&untouched.id, "/auto-oai-compact-mini off".into())
+        .unwrap();
+    idle(&hub, &untouched.id, "idle").await;
+    hub.shutdown().await;
+    drop(hub);
+    let hub = Hub::open(
+        Client::test_client_at(mock.endpoint.clone()),
+        state.path().into(),
+    )
+    .unwrap();
+    assert_eq!(engine(&hub, &untouched.id)["auto_oai_compact_mini"], false);
+    assert_eq!(
+        engine(&hub, &untouched.id)["auto_compact_preference_set"],
+        true
+    );
+    assert_eq!(engine(&hub, &off.id)["auto_oai_compact_mini"], false);
+    hub.shutdown().await;
+}
+
 #[tokio::test]
 async fn mini_auto_compaction_threshold_switch_and_restart() {
     let mut mock = Mock::new().await;
@@ -258,7 +353,7 @@ async fn mini_auto_compaction_does_not_use_subscription_credentials() {
     hub.message(&view.id, "/auto-oai-compact-mini on".into())
         .unwrap();
     idle(&hub, &view.id, "idle").await;
-    assert_eq!(engine(&hub, &view.id)["auto_oai_compact_mini"], false);
+    assert_eq!(engine(&hub, &view.id)["auto_oai_compact_mini"], true); // Rejected toggle leaves default unchanged.
     assert!(mock.requests.try_recv().is_err());
     hub.shutdown().await;
 }

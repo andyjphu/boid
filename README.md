@@ -128,8 +128,12 @@ model request. It does not rebuild Boid or refresh plugins/MCP connections.
 `/auto-oai-compact` toggles automatic OpenAI compaction above 900,000
 reported context tokens. `/auto-oai-compact-mini` toggles the same compaction
 above 240,000 tokens; it does not change the model or endpoint. Each accepts
-`on` or `off`. Enabling one mode replaces the other. Both default off and the
-selected mode survives clears and restarts. On the API-key route, compaction
+`on` or `off`. Enabling one mode replaces the other. Mini is on by default
+until the agent's auto-compaction setting is changed. The selected setting
+survives clears and server restarts. Older sessions retain a recorded choice;
+if an old disabled setting has no recorded command or safety notice, Boid cannot
+distinguish it from the former default and enables mini on migration. On the
+API-key route, compaction
 starts after the last reported input plus output usage exceeds the threshold
 and pending tools finish. It preserves the transcript and archives the previous
 context in `sessions/compactions/`. A finished turn stays finished. Failure or
