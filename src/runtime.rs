@@ -3316,6 +3316,45 @@ impl Hub {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn screen_activity_counts_all_working_some_working_none_and_empty() {
+        let hub = Hub::new(Client::test_client()).unwrap();
+        hub.add_screen().unwrap();
+        let counts = |screen: &str| hub.screens()["activity"][screen].clone();
+        assert_eq!(counts("2"), json!({"total":0,"working":0}));
+        hub.reserve_terminal_screen("terminal-only", Some(2)).unwrap();
+        hub.terminal_upsert(json!({"id":"terminal-only","running":true,"archived":false}));
+        assert_eq!(counts("2"), json!({"total":0,"working":0}));
+        let first = hub
+            .create_on_screen(
+                Create { name: "first".into(), cwd: String::new(), message: String::new() },
+                2,
+            )
+            .unwrap();
+        assert_eq!(counts("2"), json!({"total":1,"working":0}));
+        hub.status(&first.id, "working");
+        assert_eq!(counts("2"), json!({"total":1,"working":1}));
+        let second = hub
+            .create_on_screen(
+                Create { name: "second".into(), cwd: String::new(), message: String::new() },
+                2,
+            )
+            .unwrap();
+        assert_eq!(counts("2"), json!({"total":2,"working":1}));
+        hub.status(&second.id, "working");
+        assert_eq!(counts("2"), json!({"total":2,"working":2}));
+        hub.status(&first.id, "stopped");
+        assert_eq!(counts("2"), json!({"total":2,"working":1}));
+        hub.status(&first.id, "error");
+        assert_eq!(counts("2"), json!({"total":2,"working":1}));
+        hub.status(&second.id, "idle");
+        assert_eq!(counts("2"), json!({"total":2,"working":0}));
+        hub.close(&first.id).await.unwrap();
+        hub.close(&second.id).await.unwrap();
+        assert_eq!(counts("2"), json!({"total":0,"working":0}));
+        hub.shutdown().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn configured_kb_root_starts_fresh_and_finds_new_skills() {
         use std::os::unix::fs::symlink;
