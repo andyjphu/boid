@@ -2410,6 +2410,7 @@ function addSession(view) {
       "/skills": "/skills  Select a skill",
       "/oai-compact": "/oai-compact  Compact OpenAI context",
       "/auto-oai-compact": "/auto-oai-compact  Toggle compaction above 900K",
+      "/auto-oai-compact-mini": "/auto-oai-compact-mini  Toggle compaction above 240K",
       "/take-context": "/take-context  Copy a peer's context",
       "/reload": "/reload  Refresh system prompt",
       "/clear": "/clear  Start fresh model context",

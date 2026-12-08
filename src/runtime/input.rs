@@ -54,7 +54,11 @@ impl Input {
     }
 
     fn is_auto_compaction(&self) -> bool {
-        self.images.is_empty() && self.text.split_whitespace().next() == Some("/auto-oai-compact")
+        self.images.is_empty()
+            && matches!(
+                self.text.split_whitespace().next(),
+                Some("/auto-oai-compact" | "/auto-oai-compact-mini")
+            )
     }
 
     fn kind(&self) -> InputKind {
@@ -262,6 +266,11 @@ mod tests {
             ),
             (
                 json!({"id":"6","text":" /auto-oai-compact on ","order":6,"clear":false,"compact":false}),
+                InputKind::AutoCompact,
+                false,
+            ),
+            (
+                json!({"id":"6a","text":"/auto-oai-compact-mini on","order":6,"clear":false,"compact":false}),
                 InputKind::AutoCompact,
                 false,
             ),

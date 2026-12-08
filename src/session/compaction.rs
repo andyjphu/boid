@@ -9,24 +9,44 @@ impl Session {
         active: bool,
     ) -> (String, bool) {
         let words: Vec<_> = text.split_whitespace().collect();
-        let enabled = match words.as_slice() {
-            ["/auto-oai-compact"] => !self.auto_oai_compact,
-            ["/auto-oai-compact", "on"] => true,
-            ["/auto-oai-compact", "off"] => false,
-            _ => return ("Use /auto-oai-compact [on|off].".into(), active),
+        let (standard, mini) = match words.as_slice() {
+            ["/auto-oai-compact"] => (!self.auto_oai_compact, false),
+            ["/auto-oai-compact", "on"] => (true, false),
+            ["/auto-oai-compact", "off"] => (false, self.auto_oai_compact_mini),
+            ["/auto-oai-compact-mini"] => (false, !self.auto_oai_compact_mini),
+            ["/auto-oai-compact-mini", "on"] => (false, true),
+            ["/auto-oai-compact-mini", "off"] => (self.auto_oai_compact, false),
+            _ => {
+                return (
+                    "Use /auto-oai-compact [on|off] or /auto-oai-compact-mini [on|off].".into(),
+                    active,
+                );
+            }
         };
-        if enabled && profile["billing_route"] == "chatgpt" {
+        let enabled = standard || mini;
+        if enabled && !matches!(words.last(), Some(&"off")) && profile["billing_route"] == "chatgpt"
+        {
             return ("Automatic OpenAI compaction is unavailable on subscription credentials. No change or API-key request was made.".into(), active);
         }
-        self.auto_oai_compact = enabled;
-        if !enabled && self.compact_automatic && self.compact_requested {
+        self.auto_oai_compact = standard;
+        self.auto_oai_compact_mini = mini;
+        if self.compact_automatic
+            && self.compact_requested
+            && !self.auto_compaction_usage_over_threshold()
+        {
             self.compact_requested = false;
             self.compact_automatic = false;
-            // A queued automatic compaction can be the only reason the worker
-            // is active. Turning it off must not start an idle model turn.
+            // A queued automatic compaction may be the only active work.
             let resume = self.compact_resume;
             self.compact_resume = false;
-            return ("Automatic compaction is off.".into(), resume);
+            return (
+                if enabled {
+                    "Automatic compaction threshold changed; queued compaction cancelled.".into()
+                } else {
+                    "Automatic compaction is off.".into()
+                },
+                resume,
+            );
         }
         if enabled && self.auto_compaction_due() {
             self.request_compaction(active);
@@ -34,20 +54,32 @@ impl Session {
         }
         (
             if enabled {
-                "Automatic compaction is on above 900,000 context tokens.".into()
+                format!(
+                    "Automatic compaction is on above {} context tokens.",
+                    if mini { "240,000" } else { "900,000" }
+                )
             } else {
                 "Automatic compaction is off.".into()
             },
             active || self.compact_requested,
         )
     }
+    fn auto_compaction_usage_over_threshold(&self) -> bool {
+        let limit = if self.auto_oai_compact_mini {
+            240_000
+        } else {
+            900_000
+        };
+        (self.auto_oai_compact || self.auto_oai_compact_mini)
+            && self
+                .context_usage
+                .as_ref()
+                .is_some_and(|usage| usage.input_tokens.saturating_add(usage.output_tokens) > limit)
+    }
     fn auto_compaction_due(&self) -> bool {
-        self.auto_oai_compact
-            && !self.compact_requested
+        !self.compact_requested
             && self.pending.is_empty()
-            && self.context_usage.as_ref().is_some_and(|usage| {
-                usage.input_tokens.saturating_add(usage.output_tokens) > 900_000
-            })
+            && self.auto_compaction_usage_over_threshold()
     }
     pub(super) fn schedule_auto_compaction(
         &mut self,
@@ -62,6 +94,7 @@ impl Session {
         self.refresh_request_profile(hub, id)?;
         if self.profile["billing_route"] == "chatgpt" {
             self.auto_oai_compact = false;
+            self.auto_oai_compact_mini = false;
             hub.checkpoint_entries(id, self, vec![("notice".into(),
                 "Automatic compaction is off: subscription credentials do not support it. No API-key request was made.".into())])?;
         } else {
@@ -137,7 +170,8 @@ impl Session {
             Err(error) => {
                 let suffix = if automatic {
                     self.auto_oai_compact = false;
-                    "\nAutomatic compaction is off; use /auto-oai-compact on to retry."
+                    self.auto_oai_compact_mini = false;
+                    "\nAutomatic compaction is off; use /auto-oai-compact on or /auto-oai-compact-mini on to retry."
                 } else {
                     ""
                 };
@@ -153,5 +187,59 @@ impl Session {
         }
         hub.checkpoint_entries(id, self, vec![(kind.into(), notice)])?;
         Ok(resume)
+    }
+}
+
+#[cfg(test)]
+mod mini_tests {
+    use super::*;
+
+    #[test]
+    fn changing_to_higher_threshold_cancels_queued_automatic_compaction() {
+        let mut session = Session {
+            auto_oai_compact_mini: true,
+            context_usage: Some(ContextUsage {
+                input_tokens: 250_000,
+                output_tokens: 1,
+            }),
+            ..Session::default()
+        };
+        session.request_compaction(false);
+        session.compact_automatic = true;
+        let (notice, resume) = session.auto_compaction_command(
+            "/auto-oai-compact on",
+            &json!({"billing_route":"api"}),
+            false,
+        );
+        assert!(notice.contains("cancelled"));
+        assert!(!resume);
+        assert!(session.auto_oai_compact);
+        assert!(!session.auto_oai_compact_mini);
+        assert!(!session.compact_requested);
+        assert!(!session.auto_compaction_due());
+    }
+
+    #[test]
+    fn subscription_route_allows_disabling_a_different_mode() {
+        let mut session = Session {
+            auto_oai_compact: true,
+            ..Session::default()
+        };
+        let (notice, resume) = session.auto_compaction_command(
+            "/auto-oai-compact-mini off",
+            &json!({"billing_route":"chatgpt"}),
+            false,
+        );
+        assert!(notice.contains("900,000"));
+        assert!(!resume);
+        assert!(session.auto_oai_compact);
+        assert!(!session.auto_oai_compact_mini);
+        let (notice, _) = session.auto_compaction_command(
+            "/auto-oai-compact off",
+            &json!({"billing_route":"chatgpt"}),
+            false,
+        );
+        assert_eq!(notice, "Automatic compaction is off.");
+        assert!(!session.auto_oai_compact);
     }
 }

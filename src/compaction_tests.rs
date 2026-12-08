@@ -184,6 +184,86 @@ async fn auto_compaction_threshold_idle_turn_and_persistent_preference() {
 }
 
 #[tokio::test]
+async fn mini_auto_compaction_threshold_switch_and_restart() {
+    let mut mock = Mock::new().await;
+    let state = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let hub = Hub::open(
+        Client::test_client_at(mock.endpoint.clone()),
+        state.path().into(),
+    )
+    .unwrap();
+    let view = create(&hub, work.path(), "/auto-oai-compact-mini on");
+    idle(&hub, &view.id, "idle").await;
+    assert_eq!(engine(&hub, &view.id)["auto_oai_compact_mini"], true);
+    assert_eq!(engine(&hub, &view.id)["auto_oai_compact"], false);
+    hub.message(&view.id, "At mini threshold".into()).unwrap();
+    let (_, request, release) = mock.request().await;
+    assert!(
+        !request["input"]
+            .to_string()
+            .contains("/auto-oai-compact-mini")
+    );
+    release
+        .send((StatusCode::OK, used(json!([]), 240_000)))
+        .unwrap();
+    idle(&hub, &view.id, "idle").await;
+    assert!(mock.requests.try_recv().is_err());
+    hub.message(&view.id, "Cross mini threshold".into())
+        .unwrap();
+    let (_, _, release) = mock.request().await;
+    release
+        .send((StatusCode::OK, used(json!([]), 240_001)))
+        .unwrap();
+    let (path, _, release) = mock.request().await;
+    assert_eq!(path, "/compact");
+    release.send((StatusCode::OK, compacted(window()))).unwrap();
+    idle(&hub, &view.id, "idle").await;
+    hub.message(&view.id, "/clear".into()).unwrap();
+    idle(&hub, &view.id, "idle").await;
+    assert_eq!(engine(&hub, &view.id)["auto_oai_compact_mini"], true);
+    hub.shutdown().await;
+    drop(hub);
+    let hub = Hub::open(
+        Client::test_client_at(mock.endpoint.clone()),
+        state.path().into(),
+    )
+    .unwrap();
+    assert_eq!(engine(&hub, &view.id)["auto_oai_compact_mini"], true);
+    hub.message(&view.id, "/auto-oai-compact on".into())
+        .unwrap();
+    idle(&hub, &view.id, "idle").await;
+    assert_eq!(engine(&hub, &view.id)["auto_oai_compact"], true);
+    assert_eq!(engine(&hub, &view.id)["auto_oai_compact_mini"], false);
+    hub.message(&view.id, "/auto-oai-compact-mini on".into())
+        .unwrap();
+    idle(&hub, &view.id, "idle").await;
+    assert_eq!(engine(&hub, &view.id)["auto_oai_compact"], false);
+    assert_eq!(engine(&hub, &view.id)["auto_oai_compact_mini"], true);
+    hub.message(&view.id, "/auto-oai-compact-mini off".into())
+        .unwrap();
+    idle(&hub, &view.id, "idle").await;
+    assert_eq!(engine(&hub, &view.id)["auto_oai_compact_mini"], false);
+    assert!(mock.requests.try_recv().is_err());
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn mini_auto_compaction_does_not_use_subscription_credentials() {
+    let mut mock = Mock::new().await;
+    let hub = Hub::new(Client::test_client_at(mock.endpoint.clone())).unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let view = create(&hub, work.path(), "");
+    use_subscription(&hub, &view.id);
+    hub.message(&view.id, "/auto-oai-compact-mini on".into())
+        .unwrap();
+    idle(&hub, &view.id, "idle").await;
+    assert_eq!(engine(&hub, &view.id)["auto_oai_compact_mini"], false);
+    assert!(mock.requests.try_recv().is_err());
+    hub.shutdown().await;
+}
+
+#[tokio::test]
 async fn auto_compaction_waits_for_tools_and_disables_after_failure_or_interrupt() {
     let mut mock = Mock::new().await;
     let hub = Hub::new(Client::test_client_at(mock.endpoint.clone())).unwrap();

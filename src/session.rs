@@ -80,6 +80,8 @@ pub struct Session {
     #[serde(default)]
     auto_oai_compact: bool,
     #[serde(default)]
+    auto_oai_compact_mini: bool,
+    #[serde(default)]
     compact_automatic: bool,
 }
 
@@ -389,6 +391,7 @@ impl Session {
             let automatic = self.compact_automatic;
             if automatic {
                 self.auto_oai_compact = false;
+                self.auto_oai_compact_mini = false;
             }
             self.compact_automatic = false;
             self.compact_requested = false;
@@ -398,7 +401,7 @@ impl Session {
             if automatic {
                 entries.push((
                     "notice".into(),
-                    "Automatic compaction is off. Use /auto-oai-compact on to enable it again."
+                    "Automatic compaction is off. Use /auto-oai-compact on or /auto-oai-compact-mini on to enable it again."
                         .into(),
                 ));
             }

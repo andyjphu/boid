@@ -98,8 +98,11 @@ settings are omitted. `/clear` works on either route. `/oai-compact` and its mod
 tool are unavailable on the plan route because support for the separate
 compaction endpoint is not established by this integration's documented route.
 No API-key compaction request is made as a fallback.
-`/auto-oai-compact on` is also a no-op on subscription credentials, with an
-explanation in the transcript. It never changes the pane's credential.
+`/auto-oai-compact` compacts above 900,000 reported context tokens.
+`/auto-oai-compact-mini` uses the same compaction endpoint above 240,000 tokens.
+Each command accepts `on` or `off`, and enabling one replaces the other mode.
+Neither command changes the model. Both are no-ops on subscription credentials,
+with an explanation in the transcript; neither changes the pane's credential.
 
 Credentials are stored under `$BOID_STATE_DIR/chatgpt` (by default
 `~/.local/share/boid/chatgpt`), with a private directory and owner-only atomic
