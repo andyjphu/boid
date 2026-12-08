@@ -84,6 +84,38 @@ pub struct Entry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_batch: Option<u64>,
 }
+fn has_prior_compaction_setting(entries: &[Entry]) -> bool {
+    entries.iter().enumerate().any(|(i, entry)| {
+        if entry.kind == "notice"
+            && (entry.text.starts_with("Automatic compaction is off:")
+                || entry.text.starts_with("Automatic compaction is off. Use"))
+        {
+            return true; // Preserve a prior automatic safety hold.
+        }
+        if entry.kind == "error" && entry.text.contains("Automatic compaction is off;") {
+            return true;
+        }
+        if entry.kind != "user" || !entry.images.is_empty() || entry.input_batch.is_none() {
+            return false;
+        }
+        let words: Vec<_> = entry.text.split_whitespace().collect();
+        match words.as_slice() {
+            ["/auto-oai-compact" | "/auto-oai-compact-mini", "off"] => true,
+            ["/auto-oai-compact" | "/auto-oai-compact-mini"] => {
+                // Queued user messages may precede the command's notice. A
+                // rejected toggle cannot establish a persisted preference.
+                entries[i + 1..].iter().filter(|later| later.kind == "notice")
+                    .find(|later| later.text.starts_with("Automatic compaction ")
+                        || later.text.starts_with("Automatic OpenAI compaction is unavailable"))
+                    .is_some_and(|notice| !notice.text.starts_with("Automatic OpenAI compaction is unavailable"))
+            }
+            // An accepted "on" cannot leave both old flags false without a
+            // later off, failure, or interruption, handled above.
+            _ => false,
+        }
+    })
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct View {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -646,6 +678,14 @@ impl Hub {
                         }
                     }
                     record.stream_seq = delta.seq;
+                }
+                if record.engine.auto_compaction_preference_uninitialized() {
+                    // Old false flags alone cannot distinguish default-off from an
+                    // explicit off. A processed slash command in the saved transcript can.
+                    let prior_setting = has_prior_compaction_setting(&record.view.entries);
+                    record
+                        .engine
+                        .initialize_auto_compaction_preference(prior_setting);
                 }
                 let unfinished = record.engine.has_unfinished_execution();
                 // Older releases did not persist why peer listening was held.

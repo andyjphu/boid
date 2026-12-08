@@ -2,6 +2,21 @@
 use super::*;
 
 impl Session {
+    pub(crate) fn auto_compaction_preference_uninitialized(&self) -> bool {
+        self.auto_compact_preference_set.is_none()
+    }
+
+    pub(crate) fn initialize_auto_compaction_preference(&mut self, prior_command: bool) {
+        if self.auto_compact_preference_set.is_some() {
+            return;
+        }
+        let explicitly_set = prior_command || self.auto_oai_compact || self.auto_oai_compact_mini;
+        self.auto_compact_preference_set = Some(explicitly_set);
+        if !explicitly_set {
+            self.auto_oai_compact_mini = true;
+        }
+    }
+
     pub fn auto_compaction_command(
         &mut self,
         text: &str,
@@ -34,6 +49,7 @@ impl Session {
         let enabled = standard || mini;
         self.auto_oai_compact = standard;
         self.auto_oai_compact_mini = mini;
+        self.auto_compact_preference_set = Some(true);
         if self.compact_automatic
             && self.compact_requested
             && !self.auto_compaction_usage_over_threshold()
@@ -99,6 +115,7 @@ impl Session {
         if self.profile["billing_route"] == "chatgpt" {
             self.auto_oai_compact = false;
             self.auto_oai_compact_mini = false;
+            self.auto_compact_preference_set = Some(true);
             hub.checkpoint_entries(id, self, vec![("notice".into(),
                 "Automatic compaction is off: subscription credentials do not support it. No API-key request was made.".into())])?;
         } else {
@@ -175,6 +192,7 @@ impl Session {
                 let suffix = if automatic {
                     self.auto_oai_compact = false;
                     self.auto_oai_compact_mini = false;
+                    self.auto_compact_preference_set = Some(true);
                     "\nAutomatic compaction is off; use /auto-oai-compact on or /auto-oai-compact-mini on to retry."
                 } else {
                     ""
@@ -221,6 +239,21 @@ mod mini_tests {
         assert!(!session.auto_oai_compact_mini);
         assert!(!session.compact_requested);
         assert!(!session.auto_compaction_due());
+    }
+
+    #[test]
+    fn automatic_interruption_holds_default_off_across_recovery() {
+        let mut session = Session::new("fixture".into(), "".into(), json!([]), "id".into());
+        session.request_compaction(false);
+        session.compact_automatic = true;
+        session.recover();
+        assert!(!session.auto_oai_compact_mini);
+        assert_eq!(session.auto_compact_preference_set, Some(true));
+        let serialized = serde_json::to_value(&session).unwrap();
+        let mut restored: Session = serde_json::from_value(serialized).unwrap();
+        restored.initialize_auto_compaction_preference(false);
+        assert!(!restored.auto_oai_compact_mini);
+        assert_eq!(restored.auto_compact_preference_set, Some(true));
     }
 
     #[test]
