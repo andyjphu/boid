@@ -9,7 +9,7 @@ impl Session {
         active: bool,
     ) -> (String, bool) {
         let words: Vec<_> = text.split_whitespace().collect();
-        let (standard, mini) = match words.as_slice() {
+        let (mut standard, mut mini) = match words.as_slice() {
             ["/auto-oai-compact"] => (!self.auto_oai_compact, false),
             ["/auto-oai-compact", "on"] => (true, false),
             ["/auto-oai-compact", "off"] => (false, self.auto_oai_compact_mini),
@@ -23,11 +23,15 @@ impl Session {
                 );
             }
         };
-        let enabled = standard || mini;
-        if enabled && !matches!(words.last(), Some(&"off")) && profile["billing_route"] == "chatgpt"
-        {
-            return ("Automatic OpenAI compaction is unavailable on subscription credentials. No change or API-key request was made.".into(), active);
+        if (standard || mini) && profile["billing_route"] == "chatgpt" {
+            if !matches!(words.last(), Some(&"off")) {
+                return ("Automatic OpenAI compaction is unavailable on subscription credentials. No change or API-key request was made.".into(), active);
+            }
+            // The other mode cannot run on this credential either.
+            standard = false;
+            mini = false;
         }
+        let enabled = standard || mini;
         self.auto_oai_compact = standard;
         self.auto_oai_compact_mini = mini;
         if self.compact_automatic
@@ -230,9 +234,9 @@ mod mini_tests {
             &json!({"billing_route":"chatgpt"}),
             false,
         );
-        assert!(notice.contains("900,000"));
+        assert_eq!(notice, "Automatic compaction is off.");
         assert!(!resume);
-        assert!(session.auto_oai_compact);
+        assert!(!session.auto_oai_compact);
         assert!(!session.auto_oai_compact_mini);
         let (notice, _) = session.auto_compaction_command(
             "/auto-oai-compact off",
@@ -241,5 +245,27 @@ mod mini_tests {
         );
         assert_eq!(notice, "Automatic compaction is off.");
         assert!(!session.auto_oai_compact);
+    }
+
+    #[test]
+    fn off_command_after_credential_change_cannot_schedule_compaction() {
+        let mut session = Session {
+            auto_oai_compact: true,
+            context_usage: Some(ContextUsage {
+                input_tokens: 900_001,
+                output_tokens: 1,
+            }),
+            ..Session::default()
+        };
+        let (notice, resume) = session.auto_compaction_command(
+            "/auto-oai-compact-mini off",
+            &json!({"billing_route":"chatgpt"}),
+            false,
+        );
+        assert_eq!(notice, "Automatic compaction is off.");
+        assert!(!resume);
+        assert!(!session.compact_requested);
+        assert!(!session.auto_oai_compact);
+        assert!(!session.auto_oai_compact_mini);
     }
 }
