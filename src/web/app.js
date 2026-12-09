@@ -1098,7 +1098,7 @@ function renderScreens() {
       && working >= 0 && working <= total;
     const state = !valid ? null : total === 0 ? 'empty' : working === 0 ? 'none'
       : working === total ? 'all' : 'some';
-    if (state && state !== 'empty') link.dataset.activity = state;
+    if (valid) link.dataset.activity = working > 0 ? 'working' : 'not-working';
     else delete link.dataset.activity;
     const detail = state === 'all' ? total === 1 ? '1 agent working' : `all ${total} agents working`
       : state === 'some' ? `${working} of ${total} agents working`
