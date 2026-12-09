@@ -275,6 +275,7 @@ impl Session {
             model,
             instructions,
             tools,
+            auto_oai_compact_mini: true,
             ..Self::default()
         };
         session.user(identity);

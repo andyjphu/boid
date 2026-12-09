@@ -101,8 +101,9 @@ No API-key compaction request is made as a fallback.
 `/auto-oai-compact` compacts above 900,000 reported context tokens.
 `/auto-oai-compact-mini` uses the same compaction endpoint above 240,000 tokens.
 Each command accepts `on` or `off`, and enabling one replaces the other mode.
-Neither command changes the model. Both are no-ops on subscription credentials,
-with an explanation in the transcript; neither changes the pane's credential.
+Neither command changes the model. Enabling either mode on subscription
+credentials makes no change or API-key request. An `off` command can disable a
+saved preference; neither changes the pane's credential.
 
 Credentials are stored under `$BOID_STATE_DIR/chatgpt` (by default
 `~/.local/share/boid/chatgpt`), with a private directory and owner-only atomic
