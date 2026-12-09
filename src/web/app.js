@@ -1094,16 +1094,19 @@ function renderScreens() {
     const label = screenCatalog.names?.[number] || `Screen ${number}`;
     const activity = screenCatalog.activity?.[id];
     const total = activity?.total, working = activity?.working;
+    const pendingQuestions = activity?.pending_questions ?? 0;
     const valid = Number.isInteger(total) && total >= 0 && Number.isInteger(working)
-      && working >= 0 && working <= total;
-    const state = !valid ? null : total === 0 ? 'empty' : working === 0 ? 'none'
-      : working === total ? 'all' : 'some';
-    if (state && state !== 'empty') link.dataset.activity = state;
+      && working >= 0 && working <= total && Number.isInteger(pendingQuestions) && pendingQuestions >= 0;
+    const state = !valid ? null : pendingQuestions > 0 ? 'pending' : working > 0 ? 'working' : 'none';
+    if (state) link.dataset.activity = state;
     else delete link.dataset.activity;
-    const detail = state === 'all' ? total === 1 ? '1 agent working' : `all ${total} agents working`
-      : state === 'some' ? `${working} of ${total} agents working`
-      : state === 'none' ? `${total} agent${total === 1 ? '' : 's'}, none working`
-      : state === 'empty' ? 'no agents' : null;
+    const workingDetail = total === 0 ? 'no agents'
+      : working === total ? total === 1 ? '1 agent working' : `all ${total} agents working`
+      : working > 0 ? `${working} of ${total} agents working`
+      : `${total} agent${total === 1 ? '' : 's'}, none working`;
+    const detail = state === 'pending'
+      ? `${pendingQuestions} unanswered question${pendingQuestions === 1 ? '' : 's'}, ${workingDetail}`
+      : state ? workingDetail : null;
     link.setAttribute('aria-label', detail ? `${label}, ${detail}` : label);
     if (detail) link.title = `${label}: ${detail}`;
     else link.removeAttribute('title');

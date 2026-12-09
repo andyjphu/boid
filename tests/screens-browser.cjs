@@ -121,6 +121,55 @@ const view = id => ({ id, name: id, cwd: '/tmp', status: 'idle', pending: [], en
     await other.goto('http://boid.test/?screen=1'); await ready(other, 1);
     assert.deepEqual(await keys(other), ['agent:a', 'agent:b', 'terminal:t']);
     assert.deepEqual(await keys(page), ['agent:second', 'terminal:second-terminal']);
+    // Activity is server-owned and reaches both browser windows, including off-screen tabs.
+    const count = (total, working = 0, pending_questions = 0) => ({ total, working, pending_questions });
+    const activity = (one, two, three) => ({ '1': one, '2': two, ...(three ? { '3': three } : {}) });
+    const emitActivity = async counts => {
+      screens.activity = counts;
+      await emit({ type: 'screen_activity', activity: counts });
+      screens.activity_seq = sequence;
+    };
+    const assertActivity = async (screen, state) => {
+      for (const window of [page, other]) {
+        const tab = window.locator(`#screens [data-screen="${screen}"]`);
+        await window.waitForFunction(({ screen, state }) =>
+          document.querySelector(`#screens [data-screen="${screen}"]`)?.dataset.activity === state,
+          { screen, state });
+        const color = await tab.evaluate(node => getComputedStyle(node).backgroundColor);
+        const [red, green, blue] = color.match(/\d+/g).slice(0, 3).map(Number);
+        assert.ok(state === 'pending' ? red > blue && green > blue
+          : state === 'working' ? green > red && green > blue
+          : red > green && red > blue, `${state} screen tab has the expected color: ${color}`);
+      }
+    };
+    await emitActivity(activity(count(2), count(1)));
+    await assertActivity(1, 'none');
+    await assertActivity(2, 'none'); // A terminal does not count as an agent.
+    agents[0].status = 'working';
+    await emit({ type: 'status', session_id: 'a', status: 'working' });
+    await emitActivity(activity(count(2, 1), count(1)));
+    await assertActivity(1, 'working'); // One working agent is enough.
+    const unanswered = { id: 'question-b', question: 'Which draft?', blocking: false, answer: null };
+    agents[1].questions = [unanswered];
+    await emit({ type: 'questions', session_id: 'b', questions: [unanswered] });
+    await emitActivity(activity(count(2, 1, 1), count(1)));
+    await assertActivity(1, 'pending'); // An unanswered nonblocking question wins over working.
+    agents[2].questions = [unanswered];
+    await emit({ type: 'questions', session_id: 'second', questions: [unanswered] });
+    await emitActivity(activity(count(2, 1, 1), count(1, 0, 1)));
+    await assertActivity(2, 'pending'); // The question belongs to an off-screen agent in the other window.
+    agents[1].questions = [];
+    await emit({ type: 'questions', session_id: 'b', questions: [] });
+    await emitActivity(activity(count(2, 1), count(1, 0, 1)));
+    await assertActivity(1, 'working');
+    agents[2].questions = [];
+    await emit({ type: 'questions', session_id: 'second', questions: [] });
+    await emitActivity(activity(count(2, 1), count(1)));
+    await assertActivity(2, 'none');
+    agents[0].status = 'idle';
+    await emit({ type: 'status', session_id: 'a', status: 'idle' });
+    await emitActivity(activity(count(2), count(1)));
+    await assertActivity(1, 'none');
     const label = page.locator('#screens [data-screen="2"]');
     await label.dblclick();
     const nameInput = page.getByRole('textbox', { name: 'Window name', exact: true });
@@ -144,6 +193,8 @@ const view = id => ({ id, name: id, cwd: '/tmp', status: 'idle', pending: [], en
     // The selected screen is not shared across windows, but membership is.
     await other.locator('#add-screen').click(); await ready(other, 3);
     await page.waitForFunction(() => screenCatalog.count === 3);
+    await emitActivity(activity(count(2), count(1), count(0)));
+    await assertActivity(3, 'none'); // An empty window is red, even with no agent panes.
     assert.equal(await page.evaluate(() => activeScreen), 2);
     await page.evaluate(() => receiveScreens({ revision: 0, count: 1, panes: {} }));
     assert.equal(await page.evaluate(() => screenCatalog.count), 3, 'stale responses do not revert shared screens');
