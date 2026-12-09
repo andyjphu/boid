@@ -414,6 +414,7 @@ impl Screens {
 struct ScreenActivity {
     total: u32,
     working: u32,
+    pending_questions: u32,
 }
 #[derive(Debug)]
 pub struct ScreenRevisionConflict;
@@ -1049,6 +1050,11 @@ impl Hub {
                 if view.status == "working" {
                     counts.working += 1;
                 }
+                counts.pending_questions += view
+                    .questions
+                    .iter()
+                    .filter(|q| q.answer.is_none())
+                    .count() as u32;
             }
         }
         activity
@@ -1287,7 +1293,7 @@ impl Hub {
                 }
             }
         }
-        let activity_changed = matches!(event["type"].as_str(), Some("session" | "status" | "closed"));
+        let activity_changed = matches!(event["type"].as_str(), Some("session" | "status" | "closed" | "questions"));
         let _ = self.0.events.send(event);
         if activity_changed {
             self.emit(data, json!({"type":"screen_activity", "activity":Self::screen_activity(data)}));
@@ -3321,37 +3327,66 @@ mod tests {
         let hub = Hub::new(Client::test_client()).unwrap();
         hub.add_screen().unwrap();
         let counts = |screen: &str| hub.screens()["activity"][screen].clone();
-        assert_eq!(counts("2"), json!({"total":0,"working":0}));
+        assert_eq!(counts("2"), json!({"total":0,"working":0,"pending_questions":0}));
         hub.reserve_terminal_screen("terminal-only", Some(2)).unwrap();
         hub.terminal_upsert(json!({"id":"terminal-only","running":true,"archived":false}));
-        assert_eq!(counts("2"), json!({"total":0,"working":0}));
+        assert_eq!(counts("2"), json!({"total":0,"working":0,"pending_questions":0}));
         let first = hub
             .create_on_screen(
                 Create { name: "first".into(), cwd: String::new(), message: String::new() },
                 2,
             )
             .unwrap();
-        assert_eq!(counts("2"), json!({"total":1,"working":0}));
+        assert_eq!(counts("2"), json!({"total":1,"working":0,"pending_questions":0}));
         hub.status(&first.id, "working");
-        assert_eq!(counts("2"), json!({"total":1,"working":1}));
+        assert_eq!(counts("2"), json!({"total":1,"working":1,"pending_questions":0}));
         let second = hub
             .create_on_screen(
                 Create { name: "second".into(), cwd: String::new(), message: String::new() },
                 2,
             )
             .unwrap();
-        assert_eq!(counts("2"), json!({"total":2,"working":1}));
+        assert_eq!(counts("2"), json!({"total":2,"working":1,"pending_questions":0}));
         hub.status(&second.id, "working");
-        assert_eq!(counts("2"), json!({"total":2,"working":2}));
+        assert_eq!(counts("2"), json!({"total":2,"working":2,"pending_questions":0}));
         hub.status(&first.id, "stopped");
-        assert_eq!(counts("2"), json!({"total":2,"working":1}));
+        assert_eq!(counts("2"), json!({"total":2,"working":1,"pending_questions":0}));
         hub.status(&first.id, "error");
-        assert_eq!(counts("2"), json!({"total":2,"working":1}));
+        assert_eq!(counts("2"), json!({"total":2,"working":1,"pending_questions":0}));
         hub.status(&second.id, "idle");
-        assert_eq!(counts("2"), json!({"total":2,"working":0}));
+        assert_eq!(counts("2"), json!({"total":2,"working":0,"pending_questions":0}));
         hub.close(&first.id).await.unwrap();
         hub.close(&second.id).await.unwrap();
-        assert_eq!(counts("2"), json!({"total":0,"working":0}));
+        assert_eq!(counts("2"), json!({"total":0,"working":0,"pending_questions":0}));
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn screen_activity_tracks_unanswered_questions_on_other_screens() {
+        let hub = Hub::new(Client::test_client()).unwrap();
+        hub.add_screen().unwrap();
+        let agent = hub.create_on_screen(
+            Create { name: "questioner".into(), cwd: String::new(), message: String::new() },
+            1,
+        ).unwrap();
+        hub.status(&agent.id, "working");
+        let (_, mut events) = hub.subscribe_screen(true, Some(2));
+        let question = hub.register_question(&agent.id, "question-call", PromptArgs {
+            question: "Which direction?".into(), blocking: false, wait_seconds: None,
+        }).unwrap();
+        assert_eq!(hub.screens()["activity"]["1"],
+            json!({"total":1,"working":1,"pending_questions":1}));
+        let event = (0..10).filter_map(|_| events.try_recv().ok())
+            .find(|event| event["type"] == "screen_activity")
+            .expect("question change publishes screen activity");
+        assert!(hub.screen_event(&event, Some(2)));
+        assert_eq!(event["activity"]["1"]["pending_questions"], 1);
+        hub.answer_question(&agent.id, &question.id, "Proceed".into()).unwrap();
+        assert_eq!(hub.screens()["activity"]["1"]["pending_questions"], 0);
+        let answered = (0..10).filter_map(|_| events.try_recv().ok())
+            .find(|event| event["type"] == "screen_activity")
+            .expect("answer publishes screen activity");
+        assert_eq!(answered["activity"]["1"]["pending_questions"], 0);
         hub.shutdown().await;
     }
 

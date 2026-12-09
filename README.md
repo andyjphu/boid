@@ -86,8 +86,9 @@ creation button to find active agents.
 Drag a pane's empty header area to move the whole pane, or drag an individual
 tab onto a screen number to move that session to another screen. Drag the top
 screen tabs to reorder them. The order is shared and survives restarts; screen numbers remain stable. Tabs
-are green when all agents work, yellow when some work, and red when none work. Screens
-without agents remain gray. An empty window is removed when leaving it; hidden agent
+are yellow if any agent on the screen has an unanswered question, green if none has
+an unanswered question but any agent is working, and red otherwise, including screens
+with no agents or only terminals. An empty window is removed when leaving it; hidden agent
 tabs and running or starting terminals keep it open.
 At least one window remains.
 
