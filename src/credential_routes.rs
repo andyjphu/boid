@@ -7,7 +7,7 @@ pub(super) fn routes() -> Router<App> {
         .route("/api/credentials/sign-in", post(sign_in))
         .route(
             "/api/credentials/{id}",
-            axum::routing::patch(edit_credential).delete(delete_credential),
+            axum::routing::get(credential_key).patch(edit_credential).delete(delete_credential),
         )
         .route("/api/pane-groups", get(pane_groups))
         .route("/api/pane-groups/move", post(move_tab))
@@ -26,6 +26,14 @@ fn publish(app: &App) -> ApiResult<Value> {
 }
 async fn credentials(State(app): State<App>) -> ApiResult<Json<Value>> {
     Ok(Json(registry(&app)?))
+}
+async fn credential_key(
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    // Reveal one API key only on an authenticated, explicit edit request.
+    let key = auth(&app)?.named_api_key(&id).map_err(invalid)?;
+    Ok(([("cache-control", "no-store")], Json(json!({"key":key}))))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -211,6 +219,16 @@ mod tests {
         assert!(!result.to_string().contains("fixture-secret-value"));
         let id = result["id"].as_str().unwrap();
         assert!(Uuid::parse_str(id).is_ok());
+        let hidden = http.get(format!("{url}/{id}")).send().await.unwrap();
+        assert_eq!(hidden.status(), StatusCode::UNAUTHORIZED);
+        let revealed = http.get(format!("{url}/{id}"))
+            .bearer_auth(&token).send().await.unwrap();
+        assert_eq!(revealed.headers()["cache-control"], "no-store");
+        assert_eq!(revealed.json::<Value>().await.unwrap(), json!({"key":"fixture-secret-value"}));
+        let missing = http.get(format!("{url}/missing"))
+            .bearer_auth(&token).send().await.unwrap();
+        assert!(!missing.status().is_success());
+        assert!(!missing.text().await.unwrap().contains("fixture-secret-value"));
         let edited: Value = http
             .patch(format!("{url}/{id}"))
             .bearer_auth(&token)
@@ -225,6 +243,10 @@ mod tests {
             .unwrap();
         assert_eq!(edited["registry"]["credentials"][0]["name"], "Renamed");
         assert!(!edited.to_string().contains("fixture-replaced-secret"));
+        let revealed = http.get(format!("{url}/{id}"))
+            .bearer_auth(&token).send().await.unwrap()
+            .error_for_status().unwrap().json::<Value>().await.unwrap();
+        assert_eq!(revealed, json!({"key":"fixture-replaced-secret"}));
         let removed: Value = http
             .delete(format!("{url}/{id}"))
             .bearer_auth(&token)
