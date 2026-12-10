@@ -774,6 +774,9 @@ function credentialActions(group) {
       if (!group || !serverPaneGroups) throw new Error('Pane membership is not available yet.');
       receivePaneGroups(await credentialMutation(`/api/pane-groups/${encodeURIComponent(group.record.id)}`, 'PATCH', { credential_id: id, revision: serverPaneGroups.revision }));
     },
+    async keyForEdit(id) {
+      return (await request(`/api/credentials/${encodeURIComponent(id)}`)).key;
+    },
     async saveKey(id, values) {
       const body = { ...(values.name ? { name: values.name } : {}), ...(values.key ? { key: values.key } : {}) };
       const result = await credentialMutation(id ? `/api/credentials/${encodeURIComponent(id)}` : '/api/credentials', id ? 'PATCH' : 'POST', id ? body : { type: 'api_key', ...body });
@@ -839,34 +842,57 @@ function makeCredentialPanel(host, actions) {
   addKey.type = addSubscription.type = 'button'; add.append(addKey, addSubscription);
   const error = element('p', 'error-banner'); error.hidden = true; error.setAttribute('role', 'alert');
   panel.append(table, empty, add, error); overlay.append(panel); host.append(overlay);
-  let editor = null, signature = '';
+  let editor = null, editorCredentialId = null, originalKey = null, signature = '', lastSelectedId;
   async function act(button, operation) {
     button.disabled = true; error.hidden = true;
     try { await operation(); }
     catch (failure) { showError(error, failure); }
     finally { if (button.isConnected) button.disabled = false; }
   }
-  function editKey(row = null) {
-    editor?.remove(); editor = element('form', 'credential-editor');
+  function clearEditor() {
+    editorCredentialId = originalKey = null;
+    if (!editor) return;
+    for (const input of editor.querySelectorAll('input')) input.value = '';
+    editor.remove(); editor = null;
+  }
+  async function editKey(row = null) {
+    clearEditor(); error.hidden = true; editorCredentialId = row?.id || null; editor = element('form', 'credential-editor');
     const nameLabel = element('label', '', 'Name'), nameInput = element('input');
     nameInput.value = row?.name || ''; nameInput.placeholder = 'Automatic'; nameInput.autocomplete = 'off'; nameLabel.append(nameInput);
     const keyLabel = element('label', '', 'Key'), keyInput = element('input');
-    keyInput.type = 'password'; keyInput.autocomplete = 'off'; keyInput.placeholder = row ? 'Keep current key' : 'API key'; keyInput.required = !row; keyLabel.append(keyInput);
+    keyInput.type = row ? 'text' : 'password'; keyInput.autocomplete = 'off'; keyInput.placeholder = row ? 'Loading key…' : 'API key'; keyInput.required = true; keyLabel.append(keyInput);
     const controls = element('div', 'credential-editor-actions');
     const cancel = element('button', '', 'Cancel'), save = element('button', '', 'Save'); cancel.type = 'button'; save.type = 'submit';
-    cancel.onclick = () => { keyInput.value = ''; editor.remove(); editor = null; };
+    cancel.onclick = clearEditor;
     controls.append(cancel, save); editor.append(nameLabel, keyLabel, controls); panel.insertBefore(editor, error);
     const form = editor;
+    keyInput.disabled = save.disabled = !!row;
     form.addEventListener('submit', event => {
       event.preventDefault();
+      if (editor !== form) return;
       const values = { name: nameInput.value.trim(), key: keyInput.value.trim() };
+      if (row && values.key === originalKey) values.key = '';
       nameInput.disabled = keyInput.disabled = cancel.disabled = true;
       act(save, async () => {
-        try { await actions.saveKey(row?.id || null, values); keyInput.value = ''; form.remove(); if (editor === form) editor = null; }
+        try { await actions.saveKey(row?.id || null, values); if (editor === form) clearEditor(); }
         finally { nameInput.disabled = keyInput.disabled = cancel.disabled = false; }
       });
     });
-    keyInput.focus({ preventScroll: true });
+    if (row) {
+      try {
+        const key = await actions.keyForEdit(row.id);
+        if (editor !== form) return;
+        if (typeof key !== 'string' || !key) throw new Error('Cannot read this API key.');
+        originalKey = key;
+        keyInput.value = key;
+        keyInput.placeholder = '';
+        keyInput.disabled = save.disabled = false;
+      } catch (failure) {
+        if (editor === form) { clearEditor(); showError(error, failure); }
+        return;
+      }
+    }
+    if (editor === form) keyInput.focus({ preventScroll: true });
   }
   addKey.onclick = () => editKey();
   async function subscription(id) {
@@ -876,9 +902,12 @@ function makeCredentialPanel(host, actions) {
   addSubscription.onclick = () => act(addSubscription, () => subscription(null));
   return {
     overlay,
-    dispose() { if (editor) editor.querySelector('input[type=password]').value = ''; overlay.remove(); },
+    dispose() { clearEditor(); overlay.remove(); },
     error(failure) { showError(error, failure); },
     render(credentials, selectedId, selectable = true, loading = false) {
+      if ((lastSelectedId !== undefined && lastSelectedId !== selectedId)
+          || (editorCredentialId && !credentials.some(row => row.id === editorCredentialId))) clearEditor();
+      lastSelectedId = selectedId;
       const nameCounts = new Map();
       for (const row of credentials) { const key = row.name.toLocaleLowerCase(); nameCounts.set(key, (nameCounts.get(key) || 0) + 1); }
       const displayName = row => nameCounts.get(row.name.toLocaleLowerCase()) > 1 ? `${row.name} · ${row.id.slice(-8)}` : row.name;

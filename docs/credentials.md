@@ -17,13 +17,17 @@ here removes local access; it does not revoke the provider authorization.
 
 These routes use the same Boid bearer token, browser cookie, or authorized device
 as the rest of `/api`. Agents with existing server access can use them directly.
-Registry responses and events contain metadata only. Keys appear only in the
-authenticated write request and the server's owner-only credential file.
+Registry responses and events contain metadata only. On editing an API credential,
+the lock view fetches that key separately and shows it in plaintext until the
+editor closes. The edit response is not cached or saved in browser storage.
+Keys otherwise appear only in authenticated write requests and the server's
+owner-only credential file.
 
 | Method and route | JSON input | Result |
 | --- | --- | --- |
 | `GET /api/credentials` | None | Registry |
 | `POST /api/credentials` | `{"type":"api_key","name":"Research","key":"<key>"}` | `{id, registry}` |
+| `GET /api/credentials/:id` | None | `{key}` for one API credential, on explicit authenticated edit; `Cache-Control: no-store` |
 | `PATCH /api/credentials/:id` | `{name?, key?}` | `{registry}`; key edits apply only to API credentials |
 | `DELETE /api/credentials/:id` | None | `{registry}`; affected panes become unassigned |
 | `POST /api/credentials/sign-in` | `{origin, name?, credential_id?, consent?}` | `{start_url}` for existing OAuth flow; omit ID to add |
