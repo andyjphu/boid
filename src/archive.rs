@@ -43,6 +43,7 @@ fn metadata_view(source: &View) -> View {
         id: source.id.clone(),
         name: source.name.clone(),
         tab_color: source.tab_color.clone(),
+        is_subagent: source.is_subagent,
         cwd: source.cwd.clone(),
         status: source.status.clone(),
         archived: source.archived,
@@ -101,6 +102,8 @@ struct ProbeView {
     name: String,
     #[serde(default)]
     tab_color: Option<String>,
+    #[serde(default)]
+    is_subagent: bool,
     cwd: String,
     status: String,
     #[serde(default)]
@@ -125,6 +128,7 @@ impl ArchiveProbe {
                 id: self.view.id,
                 name: self.view.name,
                 tab_color: self.view.tab_color,
+                is_subagent: self.view.is_subagent,
                 cwd: self.view.cwd,
                 status: self.view.status,
                 profile: self.view.profile,

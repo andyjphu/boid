@@ -392,6 +392,9 @@ body.disconnected #screens { opacity: .45; }
 .pane-tab.inactive .pane-icon, .pane-tab.inactive .pane-close { display: none; }
 .pane-tab.inactive:where(:not([data-status="working"])) .pane-title { color: #aaa; }
 .pane-tab[data-team-color] { background-color: var(--team-color); }
+.pane-tab[data-team-color][data-subagent]:not([data-fast]) {
+  background-color: color-mix(in srgb, var(--team-color) 80%, #181818);
+}
 .pane-tab[data-fast] { background-color: #ff453a; }
 .pane-tab:is([data-fast], [data-team-color]) .pane-title, .pane-tab:is([data-fast], [data-team-color]) .pane-icon svg,
 .pane-tab:is([data-fast], [data-team-color]) .pane-close { color: #181818; }

@@ -99,6 +99,8 @@ pub struct View {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab_color: Option<String>,
     #[serde(default)]
+    pub is_subagent: bool,
+    #[serde(default)]
     pub profile: Value,
     pub cwd: String,
     pub status: String,
@@ -967,6 +969,7 @@ impl Hub {
             id: source.id.clone(),
             name: source.name.clone(),
             tab_color: source.tab_color.clone(),
+            is_subagent: source.is_subagent,
             profile: Self::effective_profile(data, &source.id, &source.profile),
             cwd: source.cwd.clone(),
             status: source.status.clone(),
@@ -1560,10 +1563,11 @@ impl Hub {
                 "context_window":crate::api::context_window(&current.engine.model)}),
             );
         }
-        if current.view.tab_color != previous.view.tab_color {
-            events.push(
-                json!({"type":"tab_color","session_id":id,"tab_color":current.view.tab_color}),
-            );
+        if current.view.tab_color != previous.view.tab_color
+            || current.view.is_subagent != previous.view.is_subagent
+        {
+            events.push(json!({"type":"tab_color","session_id":id,
+                "tab_color":current.view.tab_color,"is_subagent":current.view.is_subagent}));
         }
         if current.view.name != previous.view.name {
             events.push(json!({"type":"name","session_id":id,"name":current.view.name}));
@@ -1926,6 +1930,7 @@ impl Hub {
                 id: id.clone(),
                 name,
                 tab_color: None,
+                is_subagent: false,
                 profile: engine.profile.clone(),
                 cwd: cwd.to_string_lossy().into_owned(),
                 status: "idle".into(),
