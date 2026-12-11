@@ -47,6 +47,15 @@ and may change then if another agent has taken that name. Existing saved agents
 keep their names and directories. Terminals retain the workspace directory selected
 by the launcher or `BOID_CWD`. `boid "task"` also starts its agent at home.
 State and background server logs live under `~/.local/share/boid` by default.
+In a browser terminal, Claude Code or Codex can use the mouse for its own selection.
+When one of them sends an OSC 52 clipboard copy, Boid writes that text to the
+controlling browser's clipboard; a viewer and saved terminal replay cannot copy.
+If Chrome blocks the write, a Copy button appears in that terminal. To select
+visible terminal text yourself while a TUI has the mouse, Option-drag on a Mac,
+then press Command-C. Command-V pastes into the focused terminal; Control-C
+interrupts the terminal program. Clipboard-read requests from terminal programs
+are ignored. Remote copy is limited to 1 MiB. Terminal history still records
+PTY output, which can include encoded OSC 52 clipboard text.
 For browser access without copying a server token, use
 [SSH-authorized passkey enrollment](docs/passkeys.md).
 

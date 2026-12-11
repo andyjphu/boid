@@ -3665,6 +3665,20 @@ function reconcileTerminals(infos) {
   }
 }
 
+function decodeOsc52Clipboard(data) {
+  const separator = data.indexOf(';');
+  if (separator < 0 || !['', 'c'].includes(data.slice(0, separator))) return null;
+  const encoded = data.slice(separator + 1);
+  // OSC 52 clipboard reads are not supported. Limit remote writes to 1 MiB.
+  if (!encoded || encoded === '?' || encoded.length > 1_398_104
+      || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) return null;
+  try {
+    const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
+    if (bytes.length > 1_048_576) return null;
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch { return null; }
+}
+
 function attachTerminal(info) {
   if (!info.running || info.archived) return;
   const id = String(info.id);
@@ -3674,10 +3688,18 @@ function attachTerminal(info) {
   enablePaneRename(ui, "terminal");
   const close = ui.close;
   const host = element("div", "terminal-host");
-  ui.pane.append(host, ui.error);
+  const clipboardNotice = element("div", "terminal-clipboard-notice");
+  clipboardNotice.setAttribute("role", "status");
+  clipboardNotice.hidden = true;
+  const clipboardHint = element("span", "", "Browser blocked terminal copy.");
+  const clipboardButton = element("button", "", "Copy to Mac clipboard");
+  clipboardButton.type = "button";
+  clipboardNotice.append(clipboardHint, clipboardButton);
+  ui.pane.append(host, clipboardNotice, ui.error);
   const term = new Terminal({
     cursorBlink: true,
     disableStdin: true,
+    macOptionClickForcesSelection: true,
     fontFamily: '"MesloLGS NF", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
     fontSize: 11,
     scrollback: 5000,
@@ -3694,6 +3716,52 @@ function attachTerminal(info) {
   let replaying = true;
   let wantsControl = false;
   let rendering = Promise.resolve();
+  let clipboardRevision = 0;
+  let pendingClipboard = null;
+  const canCopy = () => !closed && !replaying && controller && socket?.readyState === WebSocket.OPEN;
+  function clearPendingCopy() {
+    clipboardRevision++;
+    pendingClipboard = null;
+    clipboardNotice.hidden = true;
+    clipboardButton.disabled = false;
+    clipboardButton.hidden = false;
+  }
+  function writeClipboard(text, revision) {
+    if (!canCopy()) return;
+    const blocked = (unavailable = false) => {
+      if (revision !== clipboardRevision || !canCopy()) return;
+      pendingClipboard = text;
+      clipboardNotice.hidden = false;
+      clipboardButton.disabled = false;
+      clipboardButton.hidden = unavailable;
+      clipboardHint.textContent = unavailable
+        ? 'Browser clipboard access is unavailable. Option-drag, then Cmd+C.'
+        : 'Browser blocked terminal copy. Click to copy, or Option-drag then Cmd+C.';
+    };
+    if (!navigator.clipboard?.writeText) { blocked(true); return; }
+    try {
+      navigator.clipboard.writeText(text).then(
+        () => { if (revision === clipboardRevision) clearPendingCopy(); },
+        () => blocked()
+      );
+    } catch { blocked(); }
+  }
+  term.parser.registerOscHandler(52, data => {
+    if (canCopy()) {
+      const text = decodeOsc52Clipboard(data);
+      if (text !== null) {
+        clearPendingCopy();
+        writeClipboard(text, clipboardRevision);
+      }
+    }
+    // Never answer OSC 52 clipboard-read queries or forward clipboard content to the PTY.
+    return true;
+  });
+  clipboardButton.addEventListener('click', () => {
+    if (pendingClipboard === null || !canCopy()) { clearPendingCopy(); return; }
+    clipboardButton.disabled = true;
+    writeClipboard(pendingClipboard, clipboardRevision);
+  });
   function send(message) {
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
   }
@@ -3704,6 +3772,7 @@ function attachTerminal(info) {
   }
   function connect() {
     if (closed) return;
+    clearPendingCopy();
     clearTimeout(retry);
     if (socket) { socket.onclose = null; socket.close(); }
     ui.status.textContent = "";
@@ -3731,6 +3800,7 @@ function attachTerminal(info) {
         if (message.type === "hello") clientId = message.id;
         if (message.type === "replay_start") {
           replaying = true;
+          clearPendingCopy();
           term.options.disableStdin = true;
           term.reset();
         }
@@ -3741,6 +3811,7 @@ function attachTerminal(info) {
         }
         if (message.type === "control") {
           controller = message.id === clientId;
+          if (!controller) clearPendingCopy();
           term.options.disableStdin = replaying || !controller;
           resize();
         }
@@ -3748,6 +3819,9 @@ function attachTerminal(info) {
     };
     socket.onclose = async () => {
       if (closed) return;
+      controller = false;
+      replaying = true;
+      clearPendingCopy();
       ui.pane.classList.add("disconnected");
       term.options.disableStdin = true;
       try {
@@ -3790,6 +3864,7 @@ function attachTerminal(info) {
   ui.dispose = () => {
     if (closed) return;
     closed = true;
+    clearPendingCopy();
     clearTimeout(retry);
     socket?.close();
     observer.disconnect();

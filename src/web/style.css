@@ -279,6 +279,9 @@ a { color: #b4c8dc; text-underline-offset: 3px; }
 .terminal-host .xterm-viewport::-webkit-scrollbar-thumb { background: var(--terminal-thumb-color); border: 0; border-radius: 0; }
 .terminal-host.scrolling { --terminal-thumb-color: #555; }
 .terminal-host:has(.xterm-viewport:hover) { --terminal-thumb-color: #666; }
+.terminal-clipboard-notice { position: absolute; right: 12px; bottom: 10px; z-index: 5; display: flex; align-items: center; gap: 8px; padding: 6px 8px; background: #282828; border: 1px solid #666; font-size: 11px; }
+.terminal-clipboard-notice[hidden] { display: none; }
+.terminal-clipboard-notice button { border: 1px solid #777; border-radius: 0; padding: 3px 6px; }
 .terminal-host .xterm-viewport::-webkit-scrollbar-thumb:active { background: #666; }
 .terminal-host .xterm-viewport::-webkit-scrollbar-button { display: none; }
 .terminal-host::after {
