@@ -2551,6 +2551,8 @@ function addSession(view) {
       "/oai-compact": "/oai-compact  Compact OpenAI context",
       "/auto-oai-compact": "/auto-oai-compact  Toggle compaction above 900K",
       "/auto-oai-compact-mini": "/auto-oai-compact-mini  Toggle compaction above 240K",
+      "/all-auto-oai-compact-mini": "/all-auto-oai-compact-mini  Turn on for all agents",
+      "/all-reload": "/all-reload  Reload all agents' system prompts",
       "/take-context": "/take-context  Copy a peer's context",
       "/reload": "/reload  Refresh system prompt",
       "/clear": "/clear  Start fresh model context",

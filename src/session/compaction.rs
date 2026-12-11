@@ -8,6 +8,15 @@ impl Session {
         profile: &Value,
         active: bool,
     ) -> (String, bool) {
+        self.auto_compaction_command_with_schedule(text, profile, active, true)
+    }
+    pub(crate) fn auto_compaction_command_with_schedule(
+        &mut self,
+        text: &str,
+        profile: &Value,
+        active: bool,
+        schedule: bool,
+    ) -> (String, bool) {
         let words: Vec<_> = text.split_whitespace().collect();
         let (mut standard, mut mini) = match words.as_slice() {
             ["/auto-oai-compact"] => (!self.auto_oai_compact, false),
@@ -52,7 +61,7 @@ impl Session {
                 resume,
             );
         }
-        if enabled && self.auto_compaction_due() {
+        if enabled && schedule && self.auto_compaction_due() {
             self.request_compaction(active);
             self.compact_automatic = true;
         }

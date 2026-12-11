@@ -126,6 +126,11 @@ are excluded. Referenced images are copied too. Scripts can submit
 version. Conversation, role, model, credentials, and the current skill catalog
 stay intact. It waits for the current response/tool batch and does not start a
 model request. It does not rebuild Boid or refresh plugins/MCP connections.
+`/all-reload` queues that refresh for every open ordinary agent, including
+stopped agents without resuming them. Each applies it at its next worker
+boundary; restricted review subagents are skipped to preserve their assignments.
+The issuing pane reports queued, skipped and failed counts. Each recipient
+records a notice when its refresh actually applies.
 
 `/auto-oai-compact` toggles automatic OpenAI compaction above 900,000
 reported context tokens. `/auto-oai-compact-mini` toggles the same compaction
@@ -136,7 +141,11 @@ starts after the last reported input plus output usage exceeds the threshold
 and pending tools finish. It preserves the transcript and archives the previous
 context in `sessions/compactions/`. A finished turn stays finished. Failure or
 interruption turns automatic compaction off so it cannot retry in a loop; enable
-it again to retry.
+it again to retry. `/all-auto-oai-compact-mini` queues `on` for every open
+agent without toggling a mode that is already on. It leaves stopped agents
+stopped, and enabling it alone does not start paid compaction. Eligible agents
+may compact on a later model turn. Subscription credentials cannot use OpenAI
+compaction; each agent records its own result when the queued command applies.
 
 Enabling on subscription credentials makes no change and no API-key request.
 If an enabled agent switches to subscription credentials, automatic compaction
