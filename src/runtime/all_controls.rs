@@ -22,14 +22,13 @@ impl Hub {
             if let Some(error) = &origin.storage_error {
                 bail!("Session storage failed: {error}");
             }
-            // A reviewer's template includes its assignment. Ordinary /reload
-            // would replace it with the full agent prompt, so leave it intact.
-            let skip_reviewers = target_text == "/reload";
+            // Review subagents keep their scoped assignment and are excluded
+            // from fleet controls. Ordinary /reload would erase that assignment.
             let mut skipped_reviewers = 0;
             let targets: Vec<_> = data.sessions.iter().filter_map(|(id, handle)| {
                 if handle.record.view.archived || handle.record.view.status == "ending"
                     || data.ending.contains(id) { return None; }
-                if skip_reviewers && handle.record.engine.subagent.is_some() {
+                if handle.record.engine.subagent.is_some() {
                     skipped_reviewers += 1;
                     return None;
                 }
@@ -163,6 +162,10 @@ mod tests {
         };
         assert_eq!(setting(&origin.id), true);
         assert_eq!(setting(&stopped.id), true);
+        assert_eq!(setting(&reviewer.id), false);
+        assert!(hub.view(&origin.id).unwrap().entries.iter().any(|e|
+            e.kind == "notice" && e.text.contains("Queued /auto-oai-compact-mini on")
+                && e.text.contains("1 restricted reviewers skipped")));
         hub.message(&origin.id, "/all-auto-oai-compact-mini".into()).unwrap();
         pending_cleared(&hub, &stopped.id).await;
         assert_eq!(setting(&stopped.id), true); // ON again, never toggled off.
