@@ -10,8 +10,9 @@ metadata, survive clears, compaction, moves and restarts, and appear in status
 context and `list_agents`. Recoloring does not wake or interrupt an agent.
 
 The palette is grey (default), red, orange, yellow, lime, green, mint, cyan, sky,
-blue, violet, magenta and rose. Fast mode displays its existing red background;
-the chosen team color returns when fast mode ends.
+blue, violet, magenta and rose. A new subagent inherits its parent's current
+color; its tab uses a darker shade to distinguish it. Fast mode displays its
+existing red background; the chosen team color returns when fast mode ends.
 
 Drag a tab onto a numbered screen button to move it. The destination highlights
 blue. The moved tab becomes a pane appended after existing destination panes.

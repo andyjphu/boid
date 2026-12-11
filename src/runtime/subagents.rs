@@ -105,7 +105,7 @@ impl Hub {
         } else if claim_path.exists() {
             bail!("Cannot read earlier subagent claim.");
         }
-        let (screen, group, cwd, profile, authorized_entry) = crate::blocking::run(
+        let (screen, group, cwd, profile, parent_color, authorized_entry) = crate::blocking::run(
             || -> Result<_> {
                 let data = self.0.data.lock().unwrap();
                 if data.closing || data.ending.contains(parent_id) {
@@ -137,6 +137,7 @@ impl Hub {
                         String::new(),
                         existing.record.view.id.clone(),
                         Value::Null,
+                        None,
                         String::new(),
                     ));
                 }
@@ -163,6 +164,7 @@ impl Hub {
                     group.id.clone(),
                     parent.record.view.cwd.clone(),
                     parent.record.view.profile.clone(),
+                    parent.record.view.tab_color.clone(),
                     entry.id.clone(),
                 ))
             },
@@ -189,6 +191,8 @@ impl Hub {
         };
         self.update(&child.id, |record| {
             record.engine.subagent = Some(scope);
+            record.view.is_subagent = true;
+            record.view.tab_color = parent_color;
             record.engine.tools = json!([
                 tool_calls::peer_trace_definition(),
                 tool_calls::submit_subagent_findings_definition()
@@ -333,6 +337,8 @@ mod tests {
             message: String::new(),
         };
         let parent = hub.create(make()).unwrap();
+        hub.set_agent_color(&parent.id, r#"{"color":"yellow"}"#)
+            .unwrap();
         let target = hub.create(make()).unwrap();
         let other = hub.create(make()).unwrap();
         let quote = "You may dispatch a trajectory-review agent at your discretion";
@@ -350,9 +356,19 @@ mod tests {
             &args.replace(quote, "invented consent"),
         );
         assert!(wrong.is_err());
+        let (_, mut events) = hub.subscribe();
         let result = hub.spawn_subagent(&parent.id, "call-1", &args).unwrap();
         let child = result["child_id"].as_str().unwrap();
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+            event["type"] == "tab_color"
+                && event["session_id"] == child
+                && event["tab_color"] == "yellow"
+                && event["is_subagent"] == true
+        }));
         assert_eq!(result["status"], "started");
+        let child_view = hub.view(child).unwrap();
+        assert_eq!(child_view.tab_color.as_deref(), Some("yellow"));
+        assert!(child_view.is_subagent);
         let reviewer_instructions = hub.0.data.lock().unwrap().sessions[child]
             .record
             .engine
@@ -414,6 +430,9 @@ mod tests {
         hub.shutdown().await;
         drop(hub);
         let reopened = Hub::open(Client::test_client(), state.path().to_owned()).unwrap();
+        let restored_child = reopened.view(child).unwrap();
+        assert_eq!(restored_child.tab_color.as_deref(), Some("yellow"));
+        assert!(restored_child.is_subagent);
         assert!(
             reopened.0.data.lock().unwrap().sessions[child]
                 .record

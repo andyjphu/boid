@@ -2035,6 +2035,7 @@ const agentTabColors = {
 };
 function updateAgentColor(ui, color) {
   ui.view.tab_color = color || null;
+  ui.tab.toggleAttribute('data-subagent', !!ui.view.is_subagent);
   if (Object.hasOwn(agentTabColors, color)) {
     ui.tab.dataset.teamColor = color;
     ui.tab.style.setProperty('--team-color', agentTabColors[color]);
@@ -3621,7 +3622,10 @@ function startEvents() {
       }
       if (!ui) return;
       if (message.type === "questions") { setQuestions(ui, message.questions); return; }
-      if (message.type === "tab_color") { updateAgentColor(ui, message.tab_color); return; }
+      if (message.type === "tab_color") {
+        ui.view.is_subagent = !!message.is_subagent;
+        updateAgentColor(ui, message.tab_color); return;
+      }
       if (message.type === "name") { ui.setName(message.name); return; }
       if (message.type === "profile") { updateProfile(ui, message.profile, message.context_window); return; }
       if (message.type === "context_usage") {
