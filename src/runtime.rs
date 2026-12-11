@@ -21,6 +21,7 @@ pub use pane_groups::GroupRevisionConflict;
 mod archive;
 use archive::ArchivedReceipt;
 mod agent_colors;
+mod all_controls;
 mod context_export;
 mod context_take;
 mod input;
@@ -2222,6 +2223,11 @@ impl Hub {
     ) -> (Result<String>, MessageTimings) {
         let started = Instant::now();
         let mut timings = MessageTimings::default();
+        if images.is_empty() && all_controls::command(text.trim()).is_some() {
+            let result = self.all_control(id, text.trim());
+            timings.admission = started.elapsed();
+            return (result, timings);
+        }
         let result = crate::blocking::run(|| {
             if text.trim().is_empty() && images.is_empty() {
                 bail!("Message must contain text or an image.");
@@ -3032,7 +3038,7 @@ impl Hub {
                         let r = &data.sessions[&id].record;
                         r.inputs
                             .front()
-                            .is_some_and(|i| !r.paused || i.order <= r.stop_through)
+                            .is_some_and(|i| i.global_control || !r.paused || i.order <= r.stop_through)
                     });
                     if ready {
                         let needs_refresh = crate::blocking::run(|| {
@@ -3058,7 +3064,12 @@ impl Hub {
                             Ok(applied) => {
                                 if let Some(continue_work) = applied {
                                     active = continue_work || self.peers_ready(&id);
-                                    self.status(&id, if active { "working" } else { "idle" });
+                                    // A fleet control can run while Stop remains in force.
+                                    // Applying it must not relabel the paused agent as idle.
+                                    let paused = crate::blocking::run(|| self.0.data.lock().unwrap().sessions[&id].record.paused);
+                                    if !paused {
+                                        self.status(&id, if active { "working" } else { "idle" });
+                                    }
                                 }
                             }
                             Err(error) => self.fault(&id, error),

@@ -17,10 +17,14 @@ pub(super) struct Input {
     pub(super) clear: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) take_context: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) global_control: bool,
 }
 
 /// Derived from the existing persisted fields. The disk schema and precedence
 /// remain unchanged, including commands queued by older releases.
+fn is_false(value: &bool) -> bool { !*value }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InputKind {
     Message,
@@ -50,6 +54,7 @@ impl Input {
             images,
             order,
             take_context,
+            global_control: false,
         }
     }
 
@@ -158,7 +163,7 @@ impl Hub {
             let Some(input) = r.inputs.front() else {
                 return Ok(None);
             };
-            if r.paused && input.order > r.stop_through {
+            if r.paused && input.order > r.stop_through && !input.global_control {
                 return Ok(None);
             };
             let input = r.inputs.pop_front().unwrap();
@@ -206,8 +211,9 @@ impl Hub {
                         vec![]
                     }
                     InputKind::AutoCompact => {
-                        let (notice, resume) = session.auto_compaction_command(&input.text, profile.as_ref().expect("auto-compaction profile staged"), active);
-                        continue_work = resume;
+                        let (notice, resume) = session.auto_compaction_command_with_schedule(
+                            &input.text, profile.as_ref().expect("auto-compaction profile staged"), active, !input.global_control);
+                        continue_work = !(r.paused && input.global_control) && resume;
                         r.view.entries.push(Self::make_entry("notice", notice));
                         vec![]
                     }
@@ -276,6 +282,11 @@ mod tests {
             ),
             (
                 json!({"id":"7","text":" /reload ","order":7,"clear":false,"compact":false}),
+                InputKind::Reload,
+                false,
+            ),
+            (
+                json!({"id":"7a","text":"/reload","order":7,"clear":false,"compact":false,"global_control":true}),
                 InputKind::Reload,
                 false,
             ),

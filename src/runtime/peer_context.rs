@@ -248,7 +248,7 @@ mod tests {
                         order: 1,
                         compact: false,
                         clear: false,
-                        take_context: None,
+                        take_context: None, global_control: false,
                     }),
                     "new_error" => h
                         .record

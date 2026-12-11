@@ -1189,3 +1189,21 @@ async fn reload_refreshes_base_without_clearing_history_or_starting_inference() 
     assert!(mock.requests.try_recv().is_err());
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn fleet_mini_enable_above_threshold_does_not_start_paid_compaction() {
+    let mut mock = Mock::new().await;
+    let hub = Hub::new(Client::test_client_at(mock.endpoint.clone())).unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let agent = create(&hub, work.path(), "Start");
+    let (_, _, reply) = mock.request().await;
+    reply.send((StatusCode::OK, used(json!([]), 240_001))).unwrap();
+    idle(&hub, &agent.id, "idle").await;
+    assert_eq!(engine(&hub, &agent.id)["auto_oai_compact_mini"], false);
+    hub.message(&agent.id, "/all-auto-oai-compact-mini".into()).unwrap();
+    idle(&hub, &agent.id, "idle").await;
+    assert_eq!(engine(&hub, &agent.id)["auto_oai_compact_mini"], true);
+    assert_eq!(engine(&hub, &agent.id)["compact_requested"], false);
+    assert!(tokio::time::timeout(Duration::from_millis(150), mock.requests.recv()).await.is_err());
+    hub.shutdown().await;
+}
