@@ -412,6 +412,14 @@ mod tests {
         let recovered: serde_json::Value = serde_json::from_str(rows.lines().last().unwrap()).unwrap();
         assert_eq!(recovered["type"], "recovered_snapshot");
         assert_eq!(recovered["gap_after_seq"], 2);
+
+        let another = Uuid::new_v4().to_string();
+        let first = store.trace_path(&another).unwrap().unwrap();
+        std::fs::write(&first, b"{\"journal_seq\":1").unwrap();
+        assert_eq!(store.trace_cursor(&another).unwrap(), None);
+        assert_eq!(std::fs::metadata(first).unwrap().len(), 0);
+        assert!(std::fs::read_dir(state.path().join("sessions")).unwrap()
+            .any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with(&format!("{another}.trace.torn-"))));
     }
 
     #[test]

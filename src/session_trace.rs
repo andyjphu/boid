@@ -19,7 +19,7 @@ impl SessionStore {
             Err(e) => return Err(e.into()),
         };
         let length = file.metadata()?.len();
-        if length == 0 { bail!("Empty conversation trace {}; original retained", path.display()) }
+        if length == 0 { return Ok(None) }
         let mut end = length;
         let mut buffer = [0; 8192];
         // Locate the last complete row without scanning the entire lifetime trace.
@@ -67,7 +67,20 @@ impl SessionStore {
             }
             end = from;
         }
-        bail!("Conversation trace has no complete row {}; original retained", path.display())
+        // A crash during the very first row leaves no committed history.
+        // Retain the torn bytes, then permit a snapshot from authoritative state.
+        file.seek(SeekFrom::Start(0))?;
+        let mut torn = Vec::new();
+        file.read_to_end(&mut torn)?;
+        let backup = path.with_extension(format!("torn-{}", uuid::Uuid::new_v4()));
+        let mut retained = OpenOptions::new().write(true).create_new(true)
+            .mode(0o600).open(backup)?;
+        retained.write_all(&torn)?;
+        retained.sync_all()?;
+        File::open(path.parent().unwrap())?.sync_all()?;
+        file.set_len(0)?;
+        file.sync_all()?;
+        Ok(None)
     }
 
     pub(crate) fn flush_trace(&self, id: &str) -> Result<()> {
