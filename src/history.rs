@@ -404,6 +404,7 @@ mod tests {
                 .map(|i| Entry {
                     id: format!("e{i}"),
                     kind: "assistant".into(),
+                    timestamp: None,
                     text: format!("Message {i}").into(),
                     images: vec![],
                     replaces: None,

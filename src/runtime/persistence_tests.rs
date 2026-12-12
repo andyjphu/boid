@@ -175,6 +175,7 @@ async fn newer_stream_delta_survives_an_earlier_queued_snapshot() {
                     seq,
                     entry: entry.clone(),
                     text: "before ".into(),
+                    timestamp: None,
                 }))
                 .unwrap();
         }
@@ -196,6 +197,7 @@ async fn newer_stream_delta_survives_an_earlier_queued_snapshot() {
                 seq: 3,
                 entry: entry.clone(),
                 text: "newer ".into(),
+                timestamp: None,
             }))
             .unwrap();
         handle
@@ -204,6 +206,7 @@ async fn newer_stream_delta_survives_an_earlier_queued_snapshot() {
                 seq: 4,
                 entry: entry.clone(),
                 text: "output".into(),
+                timestamp: None,
             }))
             .unwrap()
     };

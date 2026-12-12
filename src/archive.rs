@@ -27,6 +27,8 @@ pub(super) struct ArchivedSession {
     pub(super) view: View,
     pub(super) entry_count: usize,
     #[serde(skip_serializing, default)]
+    pub(super) expected_trace_seq: Option<u64>,
+    #[serde(skip_serializing, default)]
     pub(super) receipts: Vec<ArchivedReceipt>,
 }
 impl ArchivedSession {
@@ -34,6 +36,7 @@ impl ArchivedSession {
         Self {
             view: metadata_view(&record.view),
             entry_count: record.view.entries.len(),
+            expected_trace_seq: Some(record.journal_seq),
             receipts: record.messages.iter().map(ArchivedReceipt::new).collect(),
         }
     }
@@ -124,6 +127,7 @@ impl ArchiveProbe {
     fn summary(self) -> ArchivedSession {
         ArchivedSession {
             entry_count: self.view.entries.0,
+            expected_trace_seq: None,
             view: View {
                 id: self.view.id,
                 name: self.view.name,
@@ -158,7 +162,7 @@ impl Hub {
         for (sender, receipts) in senders {
             store.merge_archived_receipts(&sender, &receipts)?;
         }
-        store.archive_session(id, summary)
+        store.archive_session(id, summary, summary.expected_trace_seq)
     }
     fn read_active_without_diagnostics(store: &SessionStore, id: &str) -> Result<Record> {
         // Serde skips the legacy ledger without allocating its reports. Preserve
@@ -168,7 +172,7 @@ impl Hub {
             store.backup_before_diagnostics_suspension(id)?;
             record.version = 6;
         }
-        if !matches!(record.version, 1..=12) {
+        if !matches!(record.version, 1..=13) {
             bail!(
                 "Unsupported session version {}; original retained",
                 record.version
@@ -180,7 +184,32 @@ impl Hub {
         if record.version < 7 {
             store.backup_before_incremental(id)?;
         }
-        store.replay_events::<journal::Event>(id, |event| event.apply(&mut record))?;
+        let mut trace_failed = if let Err(error) = trace::snapshot(store, id, &record) {
+            eprintln!("Conversation trace incomplete at startup for {id}: {error:#}");
+            true
+        } else { false };
+        store.replay_events::<journal::Event>(id, |event| {
+            let pending = event.seq > record.journal_seq;
+            // The authoritative journal is replayed regardless of trace health.
+            event.clone().apply(&mut record)?;
+            if pending && !trace_failed {
+                if let Err(error) = trace::event(store, id, &event) {
+                    eprintln!("Conversation trace incomplete at startup for {id}: {error:#}");
+                    trace_failed = true;
+                }
+            }
+            Ok(())
+        })?;
+        if trace_failed {
+            if let Err(error) = trace::snapshot(store, id, &record) {
+                eprintln!("Cannot mark startup trace gap for {id}: {error:#}");
+                if let Err(error) = store.mark_trace_status(id, "incomplete", record.journal_seq) {
+                    eprintln!("Cannot persist trace status for {id}: {error:#}");
+                }
+            } else if let Err(error) = store.mark_trace_status(id, "recovered_with_gap", record.journal_seq) {
+                eprintln!("Cannot persist trace status for {id}: {error:#}");
+            }
+        }
         Ok(record)
     }
     pub(super) fn load_catalog(store: &SessionStore) -> Result<Vec<Record>> {
@@ -203,7 +232,7 @@ impl Hub {
             if probe.view.id != id {
                 bail!("Session identity differs from filename; original retained");
             }
-            if !matches!(probe.version, 1..=12) {
+            if !matches!(probe.version, 1..=13) {
                 bail!(
                     "Unsupported session version {}; original retained",
                     probe.version
@@ -257,6 +286,17 @@ impl Hub {
                     .durable_record()?
                     .context("Missing final durable session")?;
                 self.0.store.save(id, &record)?;
+                if let Err(error) = trace::snapshot(&self.0.store, id, &record)
+                    .and_then(|()| self.0.store.flush_trace(id)) {
+                    eprintln!("Conversation trace incomplete at End for {id}: {error:#}");
+                    if let Err(error) = self.0.store.mark_trace_status(id, "incomplete", record.journal_seq) {
+                        eprintln!("Cannot persist trace status for {id}: {error:#}");
+                    }
+                } else if self.0.store.trace_status(id).ok().flatten().as_deref() == Some("incomplete") {
+                    if let Err(error) = self.0.store.mark_trace_status(id, "recovered_with_gap", record.journal_seq) {
+                        eprintln!("Cannot persist trace status for {id}: {error:#}");
+                    }
+                }
                 self.0.store.rotate_events(id, record.journal_seq)?;
                 self.0.store.prune_events(id, record.journal_seq)?;
                 #[cfg(test)]

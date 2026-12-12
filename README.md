@@ -105,6 +105,9 @@ including background tabs. Changing or removing it takes effect on the next
 model request; an in-progress request keeps its current credential. Removal
 leaves affected panes unassigned. Background agents continue working normally.
 
+Boid saves a private, timestamped [conversation trace](docs/archives.md) for
+retro analysis. Earlier entries without a saved clock retain unknown times.
+
 Ending an agent removes it from Boid. Its [archived trace files](docs/archives.md)
 remain on disk for manual reading or reconstructing a new agent. Archived agents
 have no history picker or reopen action and do not remain loaded in the harness.
