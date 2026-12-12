@@ -407,7 +407,7 @@ async fn peer_working_context_survives_target_checkpoint_rename_clear_and_restar
         restored.0.data.lock().unwrap().sessions[&target.id]
             .record
             .version,
-        9
+        13
     );
     assert!(
         restored.0.data.lock().unwrap().sessions[&editor.id]

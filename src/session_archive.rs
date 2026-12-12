@@ -7,6 +7,12 @@ struct Manifest<M> {
     record: String,
     sha256: String,
     stream: Option<String>,
+    #[serde(default)]
+    trace: Option<String>,
+    #[serde(default)]
+    trace_sha256: Option<String>,
+    #[serde(default)]
+    trace_status: String,
     metadata: M,
 }
 pub(super) fn digest(path: &std::path::Path) -> Result<String> {
@@ -65,7 +71,7 @@ impl SessionStore {
     }
     // The manifest is the commit point. Its full record is copied and verified
     // before publication; only afterward may the old live files be removed.
-    pub fn archive_session<M: Serialize>(&self, id: &str, metadata: &M) -> Result<()> {
+    pub fn archive_session<M: Serialize>(&self, id: &str, metadata: &M, expected_trace_seq: Option<u64>) -> Result<()> {
         uuid::Uuid::parse_str(id).context("Invalid session ID")?;
         let Some(directory) = &self.directory else {
             return Ok(());
@@ -99,11 +105,48 @@ impl SessionStore {
         } else {
             None
         };
+        // The trace is derived, not the source of truth. A failed copy must
+        // neither prevent End nor erase the full verified archive record.
+        let trace_copy = (|| -> Result<Option<(String, String)>> {
+            let Some(source) = self.trace_path(id)? else { return Ok(None) };
+            if !source.try_exists()? { return Ok(None) }
+            self.trace_cursor(id)?;
+            let name = format!("{id}-{generation}.trace.jsonl");
+            let target = archives.join(&name);
+            fs::copy(&source, &target)?;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
+            File::open(&target)?.sync_all()?;
+            let hash = digest(&source)?;
+            if digest(&target)? != hash {
+                bail!("Archive trace verification failed; original retained");
+            }
+            Ok(Some((name, hash)))
+        })();
+        let (trace, trace_sha256, trace_status) = match trace_copy {
+            Ok(Some((name, hash))) => {
+                let health = self.trace_status(id);
+                let status = match (self.trace_cursor(id), health) {
+                    (_, Ok(Some(ref status))) if status == "incomplete" => "incomplete",
+                    (_, Ok(Some(ref status))) if status == "recovered_with_gap" => "recovered_with_gap",
+                    (Ok(Some(seq)), Ok(_)) if Some(seq) == expected_trace_seq => "present_at_expected_seq_historical_gaps_possible",
+                    _ => "incomplete_or_unreadable",
+                };
+                (Some(name), Some(hash), status)
+            }
+            Ok(None) => (None, None, if expected_trace_seq.is_some() { "missing" } else { "legacy" }),
+            Err(error) => {
+                eprintln!("Conversation trace omitted from archive for {id}: {error:#}");
+                (None, None, "copy_or_source_error")
+            }
+        };
         File::open(&archives)?.sync_all()?;
         let manifest = Manifest {
             record,
             sha256,
             stream,
+            trace: trace.clone(),
+            trace_sha256,
+            trace_status: trace_status.into(),
             metadata,
         };
         let mut temporary = tempfile::NamedTempFile::new_in(&archives)?;
@@ -118,6 +161,12 @@ impl SessionStore {
         fs::remove_file(source)?;
         if journal.exists() {
             fs::remove_file(journal)?;
+        }
+        if trace.is_some() {
+            fs::remove_file(self.trace_path(id)?.unwrap())?;
+        }
+        if let Some(path) = self.trace_status_path(id)? {
+            if path.try_exists()? { fs::remove_file(path)?; }
         }
         File::open(directory)?.sync_all()?;
         Ok(())
@@ -369,6 +418,23 @@ impl SessionStore {
 mod tests {
     use super::*;
     #[test]
+    fn archive_marks_derived_trace_copy_failure_without_losing_record() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(root.path().into()).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        store.save(&id, &serde_json::json!({"version": 13, "journal_seq": 1})).unwrap();
+        let trace = store.trace_path(&id).unwrap().unwrap();
+        fs::create_dir(&trace).unwrap(); // Auxiliary trace is unreadable.
+        store.archive_session(&id, &serde_json::json!({"name":"fixture"}), Some(1)).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(root.path().join("archives").join(format!("{id}.json"))).unwrap()
+        ).unwrap();
+        assert_eq!(manifest["trace_status"], "copy_or_source_error");
+        assert!(manifest["trace"].is_null());
+        assert_eq!(store.read_archive::<serde_json::Value>(&id).unwrap()["journal_seq"], 1);
+    }
+
+    #[test]
     fn status_probe_stops_before_history_and_archive_keeps_journal() {
         let root = tempfile::tempdir().unwrap();
         let store = SessionStore::open(root.path().into()).unwrap();
@@ -396,7 +462,7 @@ mod tests {
         let delta = serde_json::json!({"seq":4,"entry":"entry","text":"retained tail"});
         store.append(&id, &delta).unwrap();
         store
-            .archive_session(&id, &serde_json::json!({"name":"fixture"}))
+            .archive_session(&id, &serde_json::json!({"name":"fixture"}), None)
             .unwrap();
         let record: serde_json::Value = store.read_archive(&id).unwrap();
         assert_eq!(

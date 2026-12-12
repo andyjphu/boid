@@ -62,6 +62,7 @@ struct Progress {
     durable: Option<Record>,
     journal_bytes: u64,
     journal_events: u64,
+    trace_failed: bool,
 }
 type Shared = Arc<(Mutex<Progress>, Condvar)>;
 
@@ -270,13 +271,14 @@ impl Lane {
 }
 
 fn drain(owner: Weak<Inner>, id: String, shared: Shared) {
-    let (mut skills, mut durable, mut journal_bytes, mut journal_events) = {
+    let (mut skills, mut durable, mut journal_bytes, mut journal_events, mut trace_failed) = {
         let mut state = shared.0.lock().unwrap();
         (
             state.skills.take(),
             state.durable.take(),
             state.journal_bytes,
             state.journal_events,
+            state.trace_failed,
         )
     };
     loop {
@@ -287,6 +289,7 @@ fn drain(owner: Weak<Inner>, id: String, shared: Shared) {
                 progress.durable = durable;
                 progress.journal_bytes = journal_bytes;
                 progress.journal_events = journal_events;
+                progress.trace_failed = trace_failed;
                 progress.running = false;
                 shared.1.notify_all();
                 return;
@@ -319,11 +322,29 @@ fn drain(owner: Weak<Inner>, id: String, shared: Shared) {
                                 .checked_add(1)
                                 .context("Journal sequence overflow")?;
                             let event = journal::Event::checkpoint(previous, &mut record)?;
-                            journal_bytes += hub.0.store.append_events(&id, &[event])?;
+                            journal_bytes += hub.0.store.append_events(&id, &[&event])?;
+                            if !trace_failed {
+                                if let Err(error) = trace::event(&hub.0.store, &id, &event)
+                                    .or_else(|_| trace::snapshot(&hub.0.store, &id, previous)
+                                        .and_then(|()| trace::event(&hub.0.store, &id, &event))) {
+                                    eprintln!("Conversation trace incomplete for {id}: {error:#}");
+                                    trace_failed = true;
+                                    if let Err(error) = hub.0.store.mark_trace_status(&id, "incomplete", record.journal_seq) {
+                                        eprintln!("Cannot persist trace status for {id}: {error:#}");
+                                    }
+                                }
+                            }
                             journal_events += 1;
                         } else {
                             // Durable version fence precedes the first append.
                             hub.save_record(&id, &mut record)?;
+                            if let Err(error) = trace::snapshot(&hub.0.store, &id, &record) {
+                                if !trace_failed { eprintln!("Conversation trace incomplete for {id}: {error:#}"); }
+                                trace_failed = true;
+                                if let Err(error) = hub.0.store.mark_trace_status(&id, "incomplete", record.journal_seq) {
+                                    eprintln!("Cannot persist trace status for {id}: {error:#}");
+                                }
+                            } else { trace_failed = false; }
                         }
                         hub.mark_durable(&id, &record);
                         skills = Some((
@@ -374,13 +395,27 @@ fn drain(owner: Weak<Inner>, id: String, shared: Shared) {
                             events.push(journal::Event {
                                 seq: sequence,
                                 base,
+                                timestamp: delta.timestamp.clone(),
                                 change: journal::Change::Delta { delta },
                             });
                         }
                         journal_bytes += hub.0.store.append_events(&id, &events)?;
                         journal_events += events.len() as u64;
                         for event in events {
+                            let logged = if trace_failed { Ok(()) } else {
+                                trace::event(&hub.0.store, &id, &event)
+                                    .or_else(|_| trace::snapshot(&hub.0.store, &id, record)
+                                        .and_then(|()| trace::event(&hub.0.store, &id, &event)))
+                            };
+                            let event_seq = event.seq;
                             event.apply(record)?;
+                            if let Err(error) = logged {
+                                eprintln!("Conversation trace incomplete for {id}: {error:#}");
+                                trace_failed = true;
+                                if let Err(error) = hub.0.store.mark_trace_status(&id, "incomplete", event_seq) {
+                                    eprintln!("Cannot persist trace status for {id}: {error:#}");
+                                }
+                            }
                         }
                         Ok(())
                     })()
@@ -436,6 +471,30 @@ fn drain(owner: Weak<Inner>, id: String, shared: Shared) {
         // only occurs when the single server-wide compactor is free.
         if journal_bytes >= 8 * 1024 * 1024 || journal_events >= 256 {
             if let (Some(hub), Some(record)) = (&hub, &durable) {
+                // Flush the sidecar if possible. A broken sidecar must not
+                // grow the authoritative journal without bound: the snapshot
+                // still permits later recovery with an explicit trace gap.
+                let trace_result = trace::snapshot(&hub.0.store, &id, record)
+                    .and_then(|()| hub.0.store.flush_trace(&id));
+                match trace_result {
+                    Ok(()) => {
+                        if trace_failed {
+                            if let Err(error) = hub.0.store.mark_trace_status(&id, "recovered_with_gap", record.journal_seq) {
+                                eprintln!("Cannot persist trace status for {id}: {error:#}");
+                            }
+                        }
+                        trace_failed = false;
+                    }
+                    Err(error) => {
+                        if !trace_failed {
+                            eprintln!("Conversation trace incomplete before journal compaction for {id}: {error:#}");
+                            if let Err(error) = hub.0.store.mark_trace_status(&id, "incomplete", record.journal_seq) {
+                                eprintln!("Cannot persist trace status for {id}: {error:#}");
+                            }
+                        }
+                        trace_failed = true;
+                    }
+                }
                 match journal::compact(hub, &id, record) {
                     Ok(true) => {
                         journal_bytes = 0;

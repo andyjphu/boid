@@ -20,6 +20,27 @@ an archived conversation.
   apply complete newline-terminated JSON deltas with `seq` greater than the
   saved `stream_seq`, in order; append each delta's `text` to its matching
   transcript `entry`. Ignore only an unfinished final line after a crash.
+- `sessions/<session-id>.trace.jsonl` records ordered Boid-schema conversation
+  rows for open agents. Each `snapshot` contains the displayed entries; later
+  `checkpoint` rows append or replace entries (including user, assistant,
+  reasoning and tool calls/results), while `delta` rows append streamed text.
+  `journal_seq` establishes order. New entries and streamed chunks carry UTC
+  RFC 3339 admission timestamps; historical entries with no saved clock have
+  `timestamp: null`. A checkpoint time is its state transition, not the time of
+  every model item in that checkpoint. `history_keep` and
+  `history_append_count` identify model-history replacement boundaries without
+  duplicating private provider items. Coalesced snapshots do not preserve every
+  intermediate state change. `recovered_snapshot` and `gap_after_seq` mark
+  missing trace intervals after a sidecar failure or journal pruning; an initial
+  `snapshot` with `history_before_seq_unknown: true` starts after a previous
+  journal history that is no longer available. These
+  files use Boid's schema, not a native Codex or Claude importer format.
+- End copies the trace to `archives/<session-id>-<generation>.trace.jsonl`
+  when available. The manifest names and hashes the copy and includes
+  `trace_status`; `missing` and `copy_or_source_error` identify absent or failed
+  copies. A private `sessions/<session-id>.trace-status` records sidecar errors
+  while the session is open. An archived record remains authoritative even if
+  the derived trace is incomplete. Older archives may have no trace.
 - The record's `view.entries` preserves the transcript, while `engine` contains
   saved model state. Referenced `skill-snapshots/` and existing context archives
   under `sessions/compactions/` and `sessions/clears/` are retained too.

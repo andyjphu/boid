@@ -431,3 +431,6 @@ mod archive;
 
 #[path = "session_journal.rs"]
 mod journal;
+
+#[path = "session_trace.rs"]
+mod trace;
