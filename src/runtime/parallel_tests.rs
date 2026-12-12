@@ -165,7 +165,7 @@ async fn parallel_tools_overlap_refill_obey_barriers_and_return_attributed_error
     assert!(outputs["error"]["error"].is_string());
     assert_eq!(
         hub.0.data.lock().unwrap().sessions[&view.id].record.version,
-        10
+        13
     );
     reply.send(json!([])).unwrap();
     until(|| hub.view(&view.id).unwrap().status == "idle").await;

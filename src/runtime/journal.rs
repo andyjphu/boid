@@ -2,14 +2,16 @@
 use super::*;
 use std::sync::Condvar;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Event {
     pub seq: u64,
     pub base: u64,
+    #[serde(default)]
+    pub timestamp: Option<String>,
     #[serde(flatten)]
     pub change: Change,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum Change {
     Checkpoint {
@@ -21,26 +23,27 @@ pub(super) enum Change {
         delta: Delta,
     },
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct HistoryPatch {
-    keep: usize,
-    append: Vec<Arc<Value>>,
+    pub(super) keep: usize,
+    pub(super) append: Vec<Arc<Value>>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct EntriesPatch {
-    length: usize,
-    append: Vec<Entry>,
-    updates: Vec<EntryUpdate>,
+    pub(super) length: usize,
+    pub(super) append: Vec<Entry>,
+    pub(super) updates: Vec<EntryUpdate>,
 }
-#[derive(Serialize, Deserialize)]
-struct EntryUpdate {
-    index: usize,
-    entry: Entry,
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct EntryUpdate {
+    pub(super) index: usize,
+    pub(super) entry: Entry,
 }
 
 fn same_entry(a: &Entry, b: &Entry) -> bool {
     a.id == b.id
         && a.kind == b.kind
+        && a.timestamp == b.timestamp
         && a.images == b.images
         && a.replaces == b.replaces
         && a.input_batch == b.input_batch
@@ -75,6 +78,7 @@ impl Event {
         Ok(Self {
             seq: next.journal_seq,
             base: previous.journal_seq,
+            timestamp: next.last_event_at.clone(),
             change: Change::Checkpoint {
                 metadata,
                 history: HistoryPatch {
@@ -111,7 +115,7 @@ impl Event {
             } => {
                 let mut next: Record = serde_json::from_value(metadata)?;
                 if next.view.id != record.view.id
-                    || !matches!(next.version, 7 | 8 | 9 | 10 | 11 | 12)
+                    || !matches!(next.version, 7 | 8 | 9 | 10 | 11 | 12 | 13)
                     || next.journal_seq != self.seq
                 {
                     bail!("Checkpoint identity/version/sequence differs; original retained");
@@ -258,12 +262,14 @@ pub(super) fn compact(hub: &Hub, id: &str, record: &Record) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     fn fixture() -> Record {
         Record {
             version: 7,
             journal_seq: 0,
             stream_seq: 0,
+            last_event_at: None,
             view: View {
                 id: Uuid::new_v4().to_string(),
                 name: "journal-fixture".into(),
@@ -360,6 +366,55 @@ mod tests {
     }
 
     #[test]
+    fn conversation_trace_records_entry_clock_stream_and_recovery_gap() {
+        let state = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(state.path().into()).unwrap();
+        let mut record = fixture();
+        let id = record.view.id.clone();
+        record.view.entries[0].timestamp = None; // legacy history has no clock.
+        store.save(&id, &record).unwrap();
+        trace::snapshot(&store, &id, &record).unwrap();
+        let delta = Delta {
+            seq: 1, entry: record.view.entries[0].id.clone(),
+            text: "more".into(), timestamp: Some("2026-01-01T00:00:00.000Z".into()),
+        };
+        let event = Event { seq: 1, base: 0, timestamp: delta.timestamp.clone(),
+            change: Change::Delta { delta } };
+        store.append_events(&id, &[&event]).unwrap();
+        trace::event(&store, &id, &event).unwrap();
+        // An interrupted append leaves a torn row. The next read retains torn
+        // bytes separately and recovers the last complete sequence.
+        let path = store.trace_path(&id).unwrap().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap()
+            .write_all(b"{\"journal_seq\":2").unwrap();
+        assert_eq!(store.trace_cursor(&id).unwrap(), Some(1));
+        event.apply(&mut record).unwrap();
+        let mut next = record.clone();
+        next.journal_seq = 2;
+        next.view.entries.push(Hub::make_entry("tool_result", "ok".into()));
+        next.last_event_at = Some("2026-01-01T00:00:01.000Z".into());
+        let checkpoint = Event::checkpoint(&record, &mut next).unwrap();
+        store.append_events(&id, &[&checkpoint]).unwrap();
+        trace::event(&store, &id, &checkpoint).unwrap();
+        let lines = std::fs::read_to_string(path).unwrap();
+        let rows: Vec<serde_json::Value> = lines.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0]["entries"][0]["timestamp"].is_null());
+        assert_eq!(rows[1]["timestamp"], "2026-01-01T00:00:00.000Z");
+        assert_eq!(rows[2]["entries_append"][0]["kind"], "tool_result");
+        assert_eq!(rows[2]["timestamp"], "2026-01-01T00:00:01.000Z");
+        assert_eq!(store.trace_cursor(&id).unwrap(), Some(2));
+        next.journal_seq = 4;
+        trace::snapshot(&store, &id, &next).unwrap();
+        let rows = std::fs::read_to_string(store.trace_path(&id).unwrap().unwrap()).unwrap();
+        let recovered: serde_json::Value = serde_json::from_str(rows.lines().last().unwrap()).unwrap();
+        assert_eq!(recovered["type"], "recovered_snapshot");
+        assert_eq!(recovered["gap_after_seq"], 2);
+    }
+
+    #[test]
     fn journal_replay_keeps_stream_order_and_rejects_sequence_gaps() {
         let state = tempfile::tempdir().unwrap();
         let store = SessionStore::open(state.path().into()).unwrap();
@@ -369,11 +424,13 @@ mod tests {
         let delta = Event {
             seq: 1,
             base: 0,
+            timestamp: None,
             change: Change::Delta {
                 delta: Delta {
                     seq: 1,
                     entry: record.view.entries[0].id.clone(),
                     text: " 🦉 streamed".into(),
+                    timestamp: None,
                 },
             },
         };
@@ -404,11 +461,13 @@ mod tests {
         let gap = Event {
             seq: 4,
             base: 3,
+            timestamp: None,
             change: Change::Delta {
                 delta: Delta {
                     seq: 2,
                     entry: record.view.entries[0].id.clone(),
                     text: "invalid".into(),
+                    timestamp: None,
                 },
             },
         };

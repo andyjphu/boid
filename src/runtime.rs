@@ -37,6 +37,7 @@ mod handoff_tests;
 #[cfg(test)]
 mod incremental_benchmark;
 mod journal;
+mod trace;
 #[cfg(test)]
 mod message_dispatch_tests;
 #[cfg(test)]
@@ -76,6 +77,9 @@ pub(crate) struct MessageTimings {
 pub struct Entry {
     pub id: String,
     pub kind: String,
+    // None means this entry predates timestamps; do not infer a time from disk metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
     // Snapshots share completed text. Streaming detaches only its active entry.
     pub text: Arc<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -216,6 +220,9 @@ struct Record {
     stream_seq: u64,
     #[serde(default)]
     journal_seq: u64,
+    // Last accepted state transition; never inferred from persistence time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_event_at: Option<String>,
 }
 impl Record {
     fn escape_boundary(&self) -> bool {
@@ -316,11 +323,13 @@ impl Record {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Delta {
     seq: u64,
     entry: String,
     text: String,
+    #[serde(default)]
+    timestamp: Option<String>,
 }
 #[derive(Clone)]
 pub struct Hub(Arc<Inner>);
@@ -659,7 +668,7 @@ impl Hub {
                 }
                 if !matches!(
                     record.version,
-                    1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12
+                    1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13
                 ) {
                     bail!(
                         "Unsupported session version {}; original retained",
@@ -815,10 +824,14 @@ impl Hub {
             Ok(hub)
         })
     }
+    fn timestamp_now() -> String {
+        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
     fn make_entry(kind: &str, text: String) -> Entry {
         Entry {
             id: Uuid::new_v4().to_string(),
             kind: kind.into(),
+            timestamp: Some(Self::timestamp_now()),
             text: text.into(),
             images: vec![],
             replaces: None,
@@ -1317,6 +1330,12 @@ impl Hub {
     }
     fn prepare_record(&self, record: &mut Record) -> Result<()> {
         record.version = record.version.max(8);
+        if record.last_event_at.is_some()
+            || record.view.entries.iter().any(|entry| entry.timestamp.is_some())
+        {
+            // Older readers would drop event times while rewriting the record.
+            record.version = record.version.max(13);
+        }
         if record.engine.subagent.is_some() {
             record.version = record.version.max(12);
         }
@@ -1456,6 +1475,7 @@ impl Hub {
         }
         let mut next = handle.record.clone();
         let result = change(&mut next)?;
+        next.last_event_at = Some(Self::timestamp_now());
         let activating = handle.draft.is_some()
             && (next.view.tab_color.is_some()
                 || !next.working_context.is_empty()
@@ -1764,6 +1784,7 @@ impl Hub {
                     seq: handle.record.stream_seq + 1,
                     entry: entry.into(),
                     text: text.into(),
+                    timestamp: Some(Self::timestamp_now()),
                 };
                 handle.record.stream_seq = delta.seq;
                 if let Some(item) = handle
@@ -1959,6 +1980,7 @@ impl Hub {
                 peer_context_clear: None,
                 stream_seq: 0,
                 journal_seq: 0,
+                last_event_at: Some(Self::timestamp_now()),
             };
             {
                 let mut data = self.0.data.lock().unwrap();
@@ -2265,6 +2287,7 @@ impl Hub {
                 let entry = Entry {
                     id: message_id.clone(),
                     kind: "user".into(),
+                    timestamp: Some(Self::timestamp_now()),
                     text: display_text.into(),
                     images: images.clone(),
                     replaces: None,
@@ -3486,8 +3509,11 @@ mod tests {
         let mut entry = Hub::make_entry("assistant", "saved text".into());
         let snapshot = entry.clone();
         assert!(Arc::ptr_eq(&entry.text, &snapshot.text));
-        let expected = json!({"id":entry.id,"kind":"assistant","text":"saved text"});
-        assert_eq!(serde_json::to_value(&snapshot).unwrap(), expected);
+        let mut expected = json!({"id":entry.id,"kind":"assistant","text":"saved text"});
+        let current = serde_json::to_value(&snapshot).unwrap();
+        assert!(current["timestamp"].as_str().is_some());
+        expected["timestamp"] = current["timestamp"].clone();
+        assert_eq!(current, expected);
         Arc::make_mut(&mut entry.text).push_str("; new delta");
         assert!(!Arc::ptr_eq(&entry.text, &snapshot.text));
         assert_eq!(snapshot.text.as_str(), "saved text");
@@ -4025,7 +4051,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(saved["version"], 8);
+        assert_eq!(saved["version"], 13);
         assert!(saved["engine"].get("skills").is_none());
         let snapshot_id = record.engine.skill_snapshot.as_ref().unwrap();
         assert_eq!(saved["engine"]["skill_snapshot"], snapshot_id.as_str());
@@ -4881,6 +4907,7 @@ mod tests {
                     seq: 1,
                     entry: entry.clone(),
                     text: "hello".into(),
+                    timestamp: None,
                 },
             )
             .unwrap();
