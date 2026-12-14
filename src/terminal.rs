@@ -13,10 +13,11 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
-    os::unix::fs::OpenOptionsExt,
-    path::PathBuf,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path as FsPath, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -26,7 +27,104 @@ use std::{
 use tokio::sync::broadcast;
 
 const REPLAY_BYTES: usize = 512 * 1024;
+
+fn executable(path: &FsPath) -> bool {
+    fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+fn find_on_path(name: &OsStr, path: Option<&OsStr>, server_cwd: &FsPath) -> Option<PathBuf> {
+    std::env::split_paths(path.unwrap_or(OsStr::new(""))).find_map(|dir| {
+        let candidate = server_cwd.join(dir).join(name);
+        executable(&candidate)
+            .then(|| fs::canonicalize(candidate).ok())
+            .flatten()
+    })
+}
+
+// None retains portable-pty's existing shell choice when zsh is not installed.
+fn terminal_shell(
+    explicit: Option<&OsStr>,
+    path: Option<&OsStr>,
+    server_cwd: &FsPath,
+) -> anyhow::Result<Option<PathBuf>> {
+    if let Some(shell) = explicit {
+        anyhow::ensure!(!shell.is_empty(), "BOID_TERMINAL_SHELL must not be empty.");
+        let shell_path = FsPath::new(shell);
+        let chosen = if shell_path.components().count() == 1 {
+            find_on_path(shell, path, server_cwd)
+        } else if shell_path.is_absolute() && executable(shell_path) {
+            Some(shell_path.to_path_buf())
+        } else {
+            None
+        };
+        return chosen.map(Some).ok_or_else(|| {
+            anyhow::anyhow!(
+                "BOID_TERMINAL_SHELL must name a login-compatible shell on PATH or an absolute shell path."
+            )
+        });
+    }
+    Ok(find_on_path(OsStr::new("zsh"), path, server_cwd))
+}
+
 type Error = (StatusCode, String);
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+
+    #[test]
+    fn zsh_default_explicit_override_and_missing_zsh_fallback() {
+        let bin = tempfile::tempdir().unwrap();
+        let zsh = bin.path().join("zsh");
+        let bash = bin.path().join("bash");
+        for shell in [&zsh, &bash] {
+            fs::write(shell, b"#!/bin/sh\n").unwrap();
+            fs::set_permissions(shell, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = bin.path().as_os_str();
+        assert_eq!(terminal_shell(None, Some(path), bin.path()).unwrap(), Some(zsh.clone()));
+        assert_eq!(
+            terminal_shell(Some(OsStr::new("bash")), Some(path), bin.path()).unwrap(),
+            Some(bash.clone())
+        );
+        assert_eq!(
+            terminal_shell(Some(bash.as_os_str()), None, bin.path()).unwrap(),
+            Some(bash)
+        );
+        fs::remove_file(zsh).unwrap();
+        assert_eq!(terminal_shell(None, Some(path), bin.path()).unwrap(), None);
+        assert!(terminal_shell(Some(OsStr::new("zsh")), Some(path), bin.path()).is_err());
+        assert!(terminal_shell(Some(OsStr::new("")), Some(path), bin.path()).is_err());
+    }
+
+    #[test]
+    fn relative_path_resolves_before_terminal_changes_directory() {
+        let server = tempfile::tempdir().unwrap();
+        let terminal_cwd = tempfile::tempdir().unwrap();
+        for (base, contents) in [
+            (server.path(), b"server".as_slice()),
+            (terminal_cwd.path(), b"terminal".as_slice()),
+        ] {
+            fs::create_dir(base.join("bin")).unwrap();
+            let zsh = base.join("bin/zsh");
+            fs::write(&zsh, contents).unwrap();
+            fs::set_permissions(&zsh, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let chosen = terminal_shell(None, Some(OsStr::new("bin")), server.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(chosen, server.path().join("bin/zsh"));
+        assert!(chosen.is_absolute());
+        assert_eq!(
+            terminal_shell(Some(OsStr::new("zsh")), Some(OsStr::new("bin")), server.path())
+                .unwrap(),
+            Some(chosen.clone())
+        );
+        assert_ne!(chosen, terminal_cwd.path().join("bin/zsh"));
+        assert_eq!(fs::read(chosen).unwrap(), b"server");
+    }
+}
 
 #[derive(Clone)]
 pub struct TerminalHub(Arc<Hub>);
@@ -390,7 +488,22 @@ impl Terminal {
         catalog: Catalog,
     ) -> anyhow::Result<Arc<Self>> {
         let pair = native_pty_system().openpty(size)?;
-        let mut command = CommandBuilder::new_default_prog();
+        let explicit = std::env::var_os("BOID_TERMINAL_SHELL");
+        let path_env: Option<OsString> = std::env::var_os("PATH");
+        let shell = terminal_shell(
+            explicit.as_deref(),
+            path_env.as_deref(),
+            &std::env::current_dir()?,
+        )?;
+        let mut command = if let Some(program) = shell {
+            let mut command = CommandBuilder::new(program.clone());
+            command.arg("-l");
+            command.env("SHELL", program);
+            command
+        } else {
+            eprintln!("zsh is unavailable on PATH; terminal uses the system default shell.");
+            CommandBuilder::new_default_prog()
+        };
         command.cwd(&cwd);
         command.env("TERM", "xterm-256color");
         command.env_remove("OPENAI_API_KEY");
