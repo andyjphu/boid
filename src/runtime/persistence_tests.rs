@@ -1111,6 +1111,25 @@ async fn end_retains_transcript_when_its_async_final_recording_fails() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_trace_flush_keeps_unclean_marker_for_next_startup() {
+    let state = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let hub = Hub::open(Client::test_client(), state.path().into()).unwrap();
+    let agent = idle_agent(&hub, work.path(), "flush-failure").await;
+    hub.record_provider_observation(&agent.id,
+        json!({"type":"boid.provider_response_headers","http_status":200}));
+    let capacity = hub.0.data.lock().unwrap().sessions[&agent.id].persistence.capacity();
+    capacity.durable_record().unwrap();
+    let trace = hub.0.store.trace_path(&agent.id).unwrap().unwrap();
+    std::fs::remove_file(&trace).unwrap();
+    std::os::unix::fs::symlink("missing-trace-fixture", &trace).unwrap();
+    hub.shutdown().await;
+    assert!(state.path().join(recovery::MARKER).exists(),
+        "a clean marker would hide lost callback observations");
+    assert_eq!(hub.0.store.trace_status(&agent.id).unwrap().as_deref(), Some("incomplete"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_observations_are_ordered_private_and_do_not_enter_model_history() {
     let state = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();

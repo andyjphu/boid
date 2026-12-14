@@ -3365,6 +3365,22 @@ impl Hub {
                 }
             }
             self.0.compactions.wait(None);
+            // A clean run marker promises that callback-only observations have
+            // reached durable storage. Flush the sidecars after their ordered
+            // writers stop, before removing the crash-uncertainty marker.
+            let live: Vec<_> = self.0.data.lock().unwrap().sessions.iter()
+                .filter(|(_, handle)| !handle.record.view.archived)
+                .map(|(id, handle)| (id.clone(), handle.record.journal_seq))
+                .collect();
+            for (id, seq) in live {
+                if let Err(error) = self.0.store.flush_trace(&id) {
+                    clean = false;
+                    eprintln!("Cannot flush conversation trace during shutdown for {id}: {error:#}");
+                    if let Err(status_error) = self.0.store.mark_trace_status(&id, "incomplete", seq) {
+                        eprintln!("Cannot mark trace incomplete for {id}: {status_error:#}");
+                    }
+                }
+            }
             clean &= self
                 .0
                 .data
