@@ -33,19 +33,26 @@ fn executable(path: &FsPath) -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-fn find_on_path(name: &OsStr, path: Option<&OsStr>) -> Option<PathBuf> {
-    std::env::split_paths(path.unwrap_or(OsStr::new("")))
-        .map(|dir| dir.join(name))
-        .find(|candidate| executable(candidate))
+fn find_on_path(name: &OsStr, path: Option<&OsStr>, server_cwd: &FsPath) -> Option<PathBuf> {
+    std::env::split_paths(path.unwrap_or(OsStr::new(""))).find_map(|dir| {
+        let candidate = server_cwd.join(dir).join(name);
+        executable(&candidate)
+            .then(|| fs::canonicalize(candidate).ok())
+            .flatten()
+    })
 }
 
 // None retains portable-pty's existing shell choice when zsh is not installed.
-fn terminal_shell(explicit: Option<&OsStr>, path: Option<&OsStr>) -> anyhow::Result<Option<PathBuf>> {
+fn terminal_shell(
+    explicit: Option<&OsStr>,
+    path: Option<&OsStr>,
+    server_cwd: &FsPath,
+) -> anyhow::Result<Option<PathBuf>> {
     if let Some(shell) = explicit {
         anyhow::ensure!(!shell.is_empty(), "BOID_TERMINAL_SHELL must not be empty.");
         let shell_path = FsPath::new(shell);
         let chosen = if shell_path.components().count() == 1 {
-            find_on_path(shell, path)
+            find_on_path(shell, path, server_cwd)
         } else if shell_path.is_absolute() && executable(shell_path) {
             Some(shell_path.to_path_buf())
         } else {
@@ -53,11 +60,11 @@ fn terminal_shell(explicit: Option<&OsStr>, path: Option<&OsStr>) -> anyhow::Res
         };
         return chosen.map(Some).ok_or_else(|| {
             anyhow::anyhow!(
-                "BOID_TERMINAL_SHELL must name an executable on PATH or an absolute executable path."
+                "BOID_TERMINAL_SHELL must name a login-compatible shell on PATH or an absolute shell path."
             )
         });
     }
-    Ok(find_on_path(OsStr::new("zsh"), path))
+    Ok(find_on_path(OsStr::new("zsh"), path, server_cwd))
 }
 
 type Error = (StatusCode, String);
@@ -76,19 +83,46 @@ mod shell_tests {
             fs::set_permissions(shell, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let path = bin.path().as_os_str();
-        assert_eq!(terminal_shell(None, Some(path)).unwrap(), Some(zsh.clone()));
+        assert_eq!(terminal_shell(None, Some(path), bin.path()).unwrap(), Some(zsh.clone()));
         assert_eq!(
-            terminal_shell(Some(OsStr::new("bash")), Some(path)).unwrap(),
+            terminal_shell(Some(OsStr::new("bash")), Some(path), bin.path()).unwrap(),
             Some(bash.clone())
         );
         assert_eq!(
-            terminal_shell(Some(bash.as_os_str()), None).unwrap(),
+            terminal_shell(Some(bash.as_os_str()), None, bin.path()).unwrap(),
             Some(bash)
         );
         fs::remove_file(zsh).unwrap();
-        assert_eq!(terminal_shell(None, Some(path)).unwrap(), None);
-        assert!(terminal_shell(Some(OsStr::new("zsh")), Some(path)).is_err());
-        assert!(terminal_shell(Some(OsStr::new("")), Some(path)).is_err());
+        assert_eq!(terminal_shell(None, Some(path), bin.path()).unwrap(), None);
+        assert!(terminal_shell(Some(OsStr::new("zsh")), Some(path), bin.path()).is_err());
+        assert!(terminal_shell(Some(OsStr::new("")), Some(path), bin.path()).is_err());
+    }
+
+    #[test]
+    fn relative_path_resolves_before_terminal_changes_directory() {
+        let server = tempfile::tempdir().unwrap();
+        let terminal_cwd = tempfile::tempdir().unwrap();
+        for (base, contents) in [
+            (server.path(), b"server".as_slice()),
+            (terminal_cwd.path(), b"terminal".as_slice()),
+        ] {
+            fs::create_dir(base.join("bin")).unwrap();
+            let zsh = base.join("bin/zsh");
+            fs::write(&zsh, contents).unwrap();
+            fs::set_permissions(&zsh, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let chosen = terminal_shell(None, Some(OsStr::new("bin")), server.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(chosen, server.path().join("bin/zsh"));
+        assert!(chosen.is_absolute());
+        assert_eq!(
+            terminal_shell(Some(OsStr::new("zsh")), Some(OsStr::new("bin")), server.path())
+                .unwrap(),
+            Some(chosen.clone())
+        );
+        assert_ne!(chosen, terminal_cwd.path().join("bin/zsh"));
+        assert_eq!(fs::read(chosen).unwrap(), b"server");
     }
 }
 
@@ -456,7 +490,11 @@ impl Terminal {
         let pair = native_pty_system().openpty(size)?;
         let explicit = std::env::var_os("BOID_TERMINAL_SHELL");
         let path_env: Option<OsString> = std::env::var_os("PATH");
-        let shell = terminal_shell(explicit.as_deref(), path_env.as_deref())?;
+        let shell = terminal_shell(
+            explicit.as_deref(),
+            path_env.as_deref(),
+            &std::env::current_dir()?,
+        )?;
         let mut command = if let Some(program) = shell {
             let mut command = CommandBuilder::new(program.clone());
             command.arg("-l");

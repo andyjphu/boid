@@ -47,9 +47,10 @@ and may change then if another agent has taken that name. Existing saved agents
 keep their names and directories. Terminals retain the workspace directory selected
 by the launcher or `BOID_CWD`. New terminals start a login zsh found on the server's
 `PATH`, even when the inherited `SHELL` is bash. Set `BOID_TERMINAL_SHELL` to an
-executable name on `PATH` or an absolute executable path to choose another shell;
-an invalid choice rejects terminal creation. If zsh is unavailable, Boid logs the
-fallback and uses the system default shell. `boid "task"` also starts its
+login-compatible shell name on `PATH` or its absolute executable path to choose
+another shell. Boid passes `-l` to the selected shell. An invalid choice rejects
+terminal creation. If zsh is unavailable, Boid logs the fallback and uses the
+system default shell. `boid "task"` also starts its
 agent at home.
 State and background server logs live under `~/.local/share/boid` by default.
 In a browser terminal, Claude Code or Codex can use the mouse for its own selection.
