@@ -700,7 +700,7 @@ async fn subscription_retry_persists_failure_without_changing_billing_or_replayi
     assert_eq!(f.provider.requests.lock().unwrap().len(), previous + 1);
     assert!(f.auth.load().unwrap().accounts[&account].paused);
     assert_eq!(
-        events[0]["failure"]["error_code"],
+        events.iter().find(|e| e["type"] == "boid.request_failure").unwrap()["failure"]["error_code"],
         "subscription_sharing_usage_limit_exceeded"
     );
 }

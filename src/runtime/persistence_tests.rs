@@ -1109,3 +1109,57 @@ async fn end_retains_transcript_when_its_async_final_recording_fails() {
     );
     hub.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_observations_are_ordered_private_and_do_not_enter_model_history() {
+    let state = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let hub = Hub::open(Client::test_client(), state.path().into()).unwrap();
+    let agent = idle_agent(&hub, work.path(), "observations").await;
+    let before = hub.0.data.lock().unwrap().sessions[&agent.id]
+        .record.engine.history_items().to_vec();
+    hub.record_provider_observation(&agent.id, json!({"type":"boid.request_prepared",
+        "model":"fixture","history_items":before.len()}));
+    hub.record_provider_observation(&agent.id, json!({"type":"boid.provider_response_headers",
+        "http_status":200,"request_id":"req-fixture"}));
+    let capacity = hub.0.data.lock().unwrap().sessions[&agent.id].persistence.capacity();
+    capacity.durable_record().unwrap();
+    let path = hub.0.store.trace_path(&agent.id).unwrap().unwrap();
+    let rows: Vec<Value> = std::fs::read_to_string(path).unwrap().lines()
+        .map(|line| serde_json::from_str(line).unwrap()).collect();
+    let observations: Vec<_> = rows.iter().filter(|row| row["type"] == "provider_observation").collect();
+    assert_eq!(observations.len(), 2);
+    assert_eq!(observations[0]["observation"]["type"], "boid.request_prepared");
+    assert_eq!(observations[1]["observation"]["request_id"], "req-fixture");
+    assert!(observations[0]["timestamp"].as_str().is_some());
+    assert_eq!(observations[0]["journal_seq"], observations[1]["journal_seq"]);
+    let after = hub.0.data.lock().unwrap().sessions[&agent.id]
+        .record.engine.history_items().to_vec();
+    assert_eq!(before, after);
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overflowing_observations_marks_private_gap_without_failing_session() {
+    let state = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let hub = Hub::open(Client::test_client(), state.path().into()).unwrap();
+    let agent = idle_agent(&hub, work.path(), "overflow").await;
+    let gate = hold_writer(&hub, &agent.id).await;
+    for n in 0..(persistence::OBSERVATION_CAPACITY + 1) {
+        hub.record_provider_observation(&agent.id,
+            json!({"type":"boid.provider_response_headers","http_attempt":n}));
+    }
+    assert!(hub.0.data.lock().unwrap().sessions[&agent.id].storage_error.is_none());
+    gate.release();
+    let capacity = hub.0.data.lock().unwrap().sessions[&agent.id].persistence.capacity();
+    capacity.durable_record().unwrap();
+    assert_eq!(hub.0.store.trace_status(&agent.id).unwrap().as_deref(), Some("incomplete"));
+    let trace = std::fs::read_to_string(hub.0.store.trace_path(&agent.id).unwrap().unwrap()).unwrap();
+    let observations: Vec<Value> = trace.lines().map(|line| serde_json::from_str(line).unwrap())
+        .filter(|row: &Value| row["type"] == "provider_observation").collect();
+    assert_eq!(observations.iter().filter(|row| row["observation"]["type"] == "boid.trace_gap").count(), 1);
+    assert_eq!(observations.iter().filter(|row| row["observation"]["type"] == "boid.provider_response_headers").count(), persistence::OBSERVATION_CAPACITY);
+    assert_eq!(hub.view(&agent.id).unwrap().status, "idle");
+    hub.shutdown().await;
+}

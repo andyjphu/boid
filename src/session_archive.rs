@@ -128,6 +128,7 @@ impl SessionStore {
                 let status = match (self.trace_cursor(id), health) {
                     (_, Ok(Some(ref status))) if status == "incomplete" => "incomplete",
                     (_, Ok(Some(ref status))) if status == "recovered_with_gap" => "recovered_with_gap",
+                    (_, Ok(Some(ref status))) if status == "uncertain_after_crash" => "uncertain_after_crash",
                     (Ok(Some(seq)), Ok(_)) if Some(seq) == expected_trace_seq => "present_at_expected_seq_historical_gaps_possible",
                     _ => "incomplete_or_unreadable",
                 };

@@ -83,6 +83,21 @@ impl SessionStore {
         Ok(None)
     }
 
+    // Provider observations share journal order but do not advance journal_seq.
+    // They are auxiliary: a crash before the sidecar append can lose this row.
+    pub(crate) fn append_trace_observation(&self, id: &str, seq: u64,
+                                            row: &serde_json::Value) -> Result<()> {
+        let Some(path) = self.trace_path(id)? else { return Ok(()) };
+        if self.trace_cursor(id)? != Some(seq) {
+            bail!("Conversation trace is missing a provider-observation boundary at {seq}");
+        }
+        let mut file = OpenOptions::new().append(true)
+            .custom_flags(libc::O_NOFOLLOW).open(path)?;
+        serde_json::to_writer(&mut file, row)?;
+        file.write_all(b"\n")?;
+        Ok(())
+    }
+
     pub(crate) fn flush_trace(&self, id: &str) -> Result<()> {
         if let Some(path) = self.trace_path(id)? {
             OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW)

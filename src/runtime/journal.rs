@@ -18,6 +18,10 @@ pub(super) enum Change {
         metadata: Value,
         history: HistoryPatch,
         entries: EntriesPatch,
+        #[serde(default)]
+        model_configuration_changed: bool,
+        #[serde(default)]
+        context_changed: bool,
     },
     Delta {
         delta: Delta,
@@ -90,6 +94,13 @@ impl Event {
                     append: new_entries[common..].to_vec(),
                     updates,
                 },
+                model_configuration_changed: previous.engine.model != next.engine.model
+                    || previous.engine.instructions != next.engine.instructions
+                    || previous.engine.tools != next.engine.tools
+                    || previous.engine.profile != next.engine.profile,
+                context_changed: previous.working_context != next.working_context
+                    || previous.working_context_editor != next.working_context_editor
+                    || previous.view.name != next.view.name,
             },
         })
     }
@@ -112,6 +123,7 @@ impl Event {
                 metadata,
                 history,
                 entries,
+                ..
             } => {
                 let mut next: Record = serde_json::from_value(metadata)?;
                 if next.view.id != record.view.id
@@ -363,6 +375,37 @@ mod tests {
             serde_json::to_vec(&before).unwrap(),
             serde_json::to_vec(&next).unwrap()
         );
+    }
+
+    #[test]
+    fn conversation_trace_preserves_private_model_items_and_context_replacement() {
+        let state = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(state.path().into()).unwrap();
+        let mut record = fixture();
+        let id = record.view.id.clone();
+        record.engine.restore_history(vec![
+            Arc::new(json!({"role":"user","content":"private input"})),
+            Arc::new(json!({"type":"reasoning","encrypted_content":"opaque fixture"})),
+            Arc::new(json!({"type":"function_call","call_id":"c1","name":"read_file","arguments":"{}"})),
+        ]);
+        store.save(&id, &record).unwrap();
+        trace::snapshot(&store, &id, &record).unwrap();
+        let mut next = record.clone();
+        next.journal_seq = 1;
+        next.engine.restore_history(vec![Arc::new(json!({"role":"user","content":"new context"}))]);
+        next.working_context = "New authorized role context".into();
+        next.view.name = "renamed".into();
+        let event = Event::checkpoint(&record, &mut next).unwrap();
+        store.append_events(&id, &[&event]).unwrap();
+        trace::event(&store, &id, &event).unwrap();
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(store.trace_path(&id).unwrap().unwrap())
+            .unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(rows[0]["model_history"][1]["encrypted_content"], "opaque fixture");
+        assert_eq!(rows[0]["model_history"][2]["name"], "read_file");
+        assert_eq!(rows[1]["history_keep"], 0);
+        assert_eq!(rows[1]["history_append"][0]["content"], "new context");
+        assert_eq!(rows[1]["role_context"]["identity"]["name"], "renamed");
+        assert_eq!(rows[1]["role_context"]["working_context"], "New authorized role context");
     }
 
     #[test]

@@ -616,6 +616,23 @@ impl Hub {
             store.save_screens(&screens)?;
             let mut records = Self::load_catalog(&store)?;
             if unclean {
+                // An abrupt process exit can lose callback-only observations
+                // that never reached the auxiliary writer. Mark uncertainty,
+                // not a fabricated completed provider event or timestamp.
+                for record in &records {
+                    let id = &record.view.id;
+                    let marker = json!({"timestamp":Self::timestamp_now(),"event":{
+                        "type":"boid.trace_uncertain_after_crash",
+                        "reason":"provider observations in flight may not have been recorded"}});
+                    if let Err(error) = trace::observation(&store, id, record, &marker) {
+                        eprintln!("Cannot mark trace crash uncertainty for {id}: {error:#}");
+                    }
+                    if store.trace_status(id).ok().flatten().is_none() {
+                        if let Err(error) = store.mark_trace_status(id, "uncertain_after_crash", record.journal_seq) {
+                            eprintln!("Cannot persist trace crash status for {id}: {error:#}");
+                        }
+                    }
+                }
                 recovery::quarantine(&mut records)?;
             }
             let messages: BTreeMap<_, _> = records
@@ -1771,6 +1788,20 @@ impl Hub {
                 self.fault(id, error);
             }
         });
+    }
+    // Auxiliary provider metadata is ordered with journal operations on the
+    // background lane. A trace failure must never fail the model request.
+    pub(crate) fn record_provider_observation(&self, id: &str, event: Value) {
+        let observed = json!({"timestamp":Self::timestamp_now(),"event":event});
+        let result = crate::blocking::run(|| -> Result<()> {
+            let mut data = self.0.data.lock().unwrap();
+            let handle = data.sessions.get_mut(id).context("Unknown session")?;
+            handle.persistence.enqueue(Operation::Observation(observed))?;
+            Ok(())
+        });
+        if let Err(error) = result {
+            eprintln!("Conversation trace provider observation skipped for {id}: {error:#}");
+        }
     }
     pub fn delta(&self, session: &str, entry: &str, text: &str) {
         crate::blocking::run(|| {

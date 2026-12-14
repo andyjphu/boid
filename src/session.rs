@@ -13,6 +13,54 @@ mod prompt;
 pub(crate) use context::ContextEdit;
 use history::ModelHistory;
 
+// Provider events whose information is not already reconstructable from the
+// model history or displayed stream deltas. Do not copy HTTP headers, tokens,
+// or a completed response's entire output window a second time.
+fn trace_provider_event(event: &Value) -> Option<Value> {
+    let kind = event["type"].as_str()?;
+    match kind {
+        "boid.request_start" | "boid.request_retry"
+        | "boid.provider_response_headers" => Some(event.clone()),
+        "boid.request_failure" => {
+            let failure = &event["failure"];
+            Some(json!({"type":kind,"failure":{
+                "observed_at_ms":failure.get("observed_at_ms"),
+                "billing_route":failure.get("billing_route"),
+                "model":failure.get("model"),
+                "http_attempt":failure.get("http_attempt"),
+                "phase":failure.get("phase"),
+                "http_status":failure.get("http_status"),
+                "request_id":failure.get("request_id"),
+                "error_code":failure.get("error_code"),
+                "retry_after_ms":failure.get("retry_after_ms"),
+                "retry_delay_ms":failure.get("retry_delay_ms"),
+                "output_started":failure.get("output_started"),
+            }}))
+        },
+        "response.output_item.done" => Some(json!({
+            "type":kind,"output_index":event.get("output_index"),
+            "item":{"id":event.pointer("/item/id"),
+                "type":event.pointer("/item/type"),
+                "call_id":event.pointer("/item/call_id")},
+            "content_source":"validated_model_history_if_completed"
+        })),
+        "response.created" | "response.in_progress" | "response.queued"
+        | "response.completed" | "response.failed" | "response.incomplete" => {
+            let response = &event["response"];
+            Some(json!({"type":kind,"response":{
+                "id":response.get("id"),"model":response.get("model"),
+                "status":response.get("status"),"usage":response.get("usage"),
+                "service_tier":response.get("service_tier"),
+                "incomplete_details":response.get("incomplete_details"),
+            }}))
+        }
+        "error" => Some(json!({"type":kind,
+            "error_code":event.pointer("/error/code"),
+            "error_type":event.pointer("/error/type")})),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextUsage {
     pub input_tokens: u64,
@@ -88,6 +136,25 @@ pub struct Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_trace_keeps_completed_items_and_drops_failure_messages() {
+        let failure = json!({"type":"boid.request_failure","failure":{
+            "http_attempt":1,"http_status":429,"error_code":"rate_limit",
+            "retry_delay_ms":1000,"message":"secret-bearing provider text"}});
+        let captured = trace_provider_event(&failure).unwrap();
+        assert_eq!(captured["failure"]["error_code"], "rate_limit");
+        assert!(captured["failure"].get("message").is_none());
+        let item = json!({"type":"reasoning","id":"rs-fixture",
+            "encrypted_content":"opaque"});
+        let captured = trace_provider_event(&json!({"type":"response.output_item.done",
+            "output_index":0,"item":item})).unwrap();
+        assert_eq!(captured["item"]["id"], "rs-fixture");
+        assert_eq!(captured["content_source"], "validated_model_history_if_completed");
+        assert!(captured["item"].get("encrypted_content").is_none());
+        assert!(trace_provider_event(&json!({"type":"response.output_text.delta",
+            "delta":"already recorded in the visible transcript"})).is_none());
+    }
+
     #[test]
     fn checkpoint_histories_share_payloads_and_preserve_storage() {
         let original = json!([
@@ -580,12 +647,23 @@ impl Session {
             // boundaries. No automatic peer-roster scan or disk wait.
             let cache_plan = self.cache_plan();
             let next_boundary = cache_plan.next();
+            let context = hub.request_context(id)?;
             let input = crate::request_context::Input::new(
                 materialized.as_deref().unwrap_or(&self.history),
-                hub.request_context(id)?,
+                context.clone(),
             )
             .with_cache(cache_plan);
+            let request_only = serde_json::to_value(crate::request_context::Input::new(&[], context))?;
+            hub.record_provider_observation(id, json!({"type":"boid.request_prepared",
+                "request_metadata":crate::api::request_metadata(
+                    &self.model, &instructions, &self.tools, &self.profile)?,
+                "request_only_input":request_only[0],
+                "history_items":self.history.len(),
+                "cache":self.cache_plan().trace_summary(),
+                "image_references_materialized":self.has_image_refs(),
+                "model_request_index":self.model_requests}));
             let mut streams: BTreeMap<String, String> = BTreeMap::new();
+            let mut unvalidated_items = 0usize;
             let mut argument_entries = BTreeMap::new();
             let partial = &mut self.partial_text;
             let context_usage = &mut self.context_usage;
@@ -598,6 +676,23 @@ impl Session {
                     &self.profile,
                     |event| {
                         let event_type = event["type"].as_str().unwrap_or("");
+                        if event_type == "response.output_item.done" {
+                            unvalidated_items += 1;
+                        } else if event_type == "response.completed" {
+                            // The validated items will appear in the next model-history checkpoint.
+                            unvalidated_items = 0;
+                        } else if event_type == "boid.request_retry" && unvalidated_items > 0 {
+                            hub.record_provider_observation(id, json!({
+                                "type":"boid.trace_gap",
+                                "reason":"rejected_attempt_item_content_not_retained",
+                                "item_count":unvalidated_items,
+                                "next_attempt":event.get("next_attempt"),
+                            }));
+                            unvalidated_items = 0;
+                        }
+                        if let Some(observation) = trace_provider_event(event) {
+                            hub.record_provider_observation(id, observation);
+                        }
                         if event_type == "boid.request_failure" {
                             hub.retry_wait(id, event["failure"]["retry_delay_ms"].as_u64());
                         } else if event_type == "boid.request_start" {
