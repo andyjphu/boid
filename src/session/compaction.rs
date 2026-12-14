@@ -141,9 +141,17 @@ impl Session {
         let result = async {
             let materialized = self.provider_input(hub, id).await?;
             let input = materialized.as_deref().unwrap_or(&self.history);
+            hub.record_provider_observation(id, json!({"type":"boid.compaction_prepared",
+                "request_metadata":{"model":self.model,"instructions":instructions},
+                "history_items":self.history.len(),
+                "image_references_materialized":self.has_image_refs(),
+                "model_request_index":self.model_requests}));
             let mut result = client
                 .compact(input, &self.model, &instructions, &self.profile)
                 .await?;
+            hub.record_provider_observation(id, json!({"type":"boid.compaction_completed",
+                "id":result.get("id"),"model":result.get("model"),
+                "usage":result.get("usage"),"output_items":result["output"].as_array().map(Vec::len)}));
             let encoded_images = result["output"]
                 .as_array()
                 .is_some_and(|items| items.iter().any(crate::images::has_data_images));

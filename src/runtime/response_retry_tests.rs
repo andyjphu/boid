@@ -227,6 +227,24 @@ async fn response_retry_discards_failed_model_state_and_executes_replacement_too
             .any(|entry| entry.kind == "tool_call" && entry.text.contains("(failed-call)"))
     );
     hub.shutdown().await;
+    let trace_path = hub.0.store.trace_path(&view.id).unwrap().unwrap();
+    let rows: Vec<Value> = std::fs::read_to_string(trace_path).unwrap().lines()
+        .map(|line| serde_json::from_str(line).unwrap()).collect();
+    let observations: Vec<_> = rows.iter()
+        .filter(|row| row["type"] == "provider_observation")
+        .map(|row| &row["observation"]).collect();
+    assert!(observations.iter().any(|row| row["type"] == "boid.request_prepared"
+        && row["request_metadata"]["model"] == original["model"]));
+    assert!(observations.iter().any(|row| row["type"] == "boid.request_start"
+        && row["http_attempt"] == 1));
+    assert!(observations.iter().any(|row| row["type"] == "boid.trace_gap"
+        && row["reason"] == "rejected_attempt_item_content_not_retained"));
+    assert!(observations.iter().any(|row| row["type"] == "response.output_item.done"
+        && row["item"]["id"] == "accepted-item"
+        && row["item"].get("arguments").is_none()));
+    assert!(rows.iter().any(|row| row["type"] == "checkpoint"
+        && row["history_append"].to_string().contains("accepted-item")));
+    assert_eq!(hub.0.store.trace_status(&view.id).unwrap().as_deref(), Some("incomplete"));
     drop(hub);
     let restored = Hub::open(
         Client::test_client_at(fixture.endpoint.clone()),

@@ -20,6 +20,47 @@ an archived conversation.
   apply complete newline-terminated JSON deltas with `seq` greater than the
   saved `stream_seq`, in order; append each delta's `text` to its matching
   transcript `entry`. Ignore only an unfinished final line after a crash.
+- `sessions/<session-id>.trace.jsonl` is an automatic Boid-schema retrospective
+  record for open agents. `snapshot` starts with the displayed entries, complete
+  current model-history items (including encrypted provider reasoning), stable
+  instructions, tool definitions, model/profile, role context and token usage.
+  Each `checkpoint` adds full model-history items via `history_keep` and
+  `history_append`, plus visible entry changes and context/config changes.
+  `delta` rows retain streamed text. `provider_observation` rows retain the
+  prepared effective request metadata, request-only identity/role item, cache
+  boundary indices, successful response IDs/usage, selected provider lifecycle
+  events, completed output-item identities, and redacted failure/retry data.
+  Validated full output is saved once in model history. If an attempt is
+  rejected after producing items, its otherwise-unavailable item content is
+  recorded as a gap; interrupted attempts still show each item's conditional
+  `content_source` without inventing missing content. Compaction and clear
+  boundaries appear as history replacements with their transcript notices; prior contexts remain in
+  the existing private context archives. Image inputs retain references into
+  `images/<session-id>/`, not a second copy of base64 image bodies. Credentials
+  and HTTP authorization headers are never copied into these rows.
+
+  `journal_seq` orders durable transcript/history rows; a provider observation
+  follows the preceding journal change and may share its sequence. Each new
+  entry, stream chunk and provider observation has a UTC RFC 3339 admission
+  timestamp. A checkpoint time is its state transition, not a separate time for
+  every provider item. Old entries have `timestamp: null`; no older item times
+  are inferred. Background snapshot coalescing can omit intermediate states,
+  though retained provider observations prevent adjacent changes from being
+  merged across them. `recovered_snapshot`, `gap_after_seq`,
+  `history_before_seq_unknown` and `boid.trace_gap` mark known missing spans.
+  After an unclean restart, `boid.trace_uncertain_after_crash` records that
+  callback-only observations may have been lost even if no gap is proven.
+  Provider-hidden reasoning and product-specific fields Boid never receives
+  cannot be reconstructed. The file is not a native Codex or Claude format.
+  These rows duplicate sensitive prompt/model content under the same private
+  server state permissions, may use substantially more disk, and add unmeasured
+  background recorder work. They are not a complete wire-body dump.
+- End copies the trace to `archives/<session-id>-<generation>.trace.jsonl`
+  when available. The manifest names and hashes the copy and includes
+  `trace_status`; `missing` and `copy_or_source_error` identify absent or failed
+  copies. A private `sessions/<session-id>.trace-status` records sidecar errors
+  while the session is open. An archived record remains authoritative even if
+  the derived trace is incomplete. Older archives may have no trace.
 - The record's `view.entries` preserves the transcript, while `engine` contains
   saved model state. Referenced `skill-snapshots/` and existing context archives
   under `sessions/compactions/` and `sessions/clears/` are retained too.

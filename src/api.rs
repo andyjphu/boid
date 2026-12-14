@@ -39,6 +39,44 @@ pub fn context_window(model: &str) -> Option<u64> {
     }
 }
 
+pub(crate) fn request_metadata(model: &str, instructions: &str, tools: &Value, profile: &Value) -> Result<Value> {
+    let mut request = json!({
+        "model": model,
+        "instructions": instructions,
+        "tools": tools,
+        "parallel_tool_calls": true,
+        "stream": true,
+        "store": false,
+        "include": ["reasoning.encrypted_content"],
+        "reasoning": {"summary": "auto"}
+    });
+    if let Some(tier) = profile["service_tier"].as_str() {
+        // Subscription sharing uses the account's ordinary tier when off.
+        // Its endpoint can reject an explicit default override.
+        if profile["billing_route"] != "chatgpt" || tier != "default" {
+            request["service_tier"] = json!(tier);
+        }
+    }
+    if let Some(effort) = profile["reasoning_effort"].as_str() {
+        request["reasoning"]["effort"] = json!(effort);
+    }
+    if profile["billing_route"] != "chatgpt" {
+        if let Some(program) = profile["cyber_access_program"].as_str() {
+            request["access_programs"] = json!({"cyber": program});
+        }
+    } else {
+        let functions: Vec<_> = request["tools"]
+            .as_array()
+            .context("Invalid local tool definitions.")?
+            .iter()
+            .filter(|tool| tool["name"] != "oai_compact")
+            .cloned()
+            .collect();
+        request["tools"] = json!([{"type":"namespace","name":"boid","description":"Local Boid agent tools","tools":functions}]);
+    }
+    Ok(request)
+}
+
 pub struct Client {
     http: reqwest::Client,
     key: String,
@@ -197,40 +235,7 @@ impl Client {
         let endpoint = "https://api.openai.com/v1/responses";
         #[cfg(test)]
         let endpoint = self.endpoint.as_deref().unwrap_or(endpoint);
-        let mut request = json!({
-            "model": model,
-            "instructions": instructions,
-            "tools": tools,
-            "parallel_tool_calls": true,
-            "stream": true,
-            "store": false,
-            "include": ["reasoning.encrypted_content"],
-            "reasoning": {"summary": "auto"}
-        });
-        if let Some(tier) = profile["service_tier"].as_str() {
-            // Subscription sharing uses the account's ordinary tier when off.
-            // Its endpoint can reject an explicit default override.
-            if profile["billing_route"] != "chatgpt" || tier != "default" {
-                request["service_tier"] = json!(tier);
-            }
-        }
-        if let Some(effort) = profile["reasoning_effort"].as_str() {
-            request["reasoning"]["effort"] = json!(effort);
-        }
-        if profile["billing_route"] != "chatgpt" {
-            if let Some(program) = profile["cyber_access_program"].as_str() {
-                request["access_programs"] = json!({"cyber": program});
-            }
-        } else {
-            let functions: Vec<_> = request["tools"]
-                .as_array()
-                .context("Invalid local tool definitions.")?
-                .iter()
-                .filter(|tool| tool["name"] != "oai_compact")
-                .cloned()
-                .collect();
-            request["tools"] = json!([{"type":"namespace","name":"boid","description":"Local Boid agent tools","tools":functions}]);
-        }
+        let request = request_metadata(model, instructions, &tools, profile)?;
         // Local tools execute only after a validated complete response. An
         // abandoned generation can therefore be retried without replaying them.
         let local_tools_only = only_local_tools(&request["tools"]);
@@ -279,9 +284,7 @@ impl Client {
                     })
             };
             http_attempt += 1;
-            if http_attempt > 1 {
-                on_event(&json!({"type":"boid.request_start","http_attempt":http_attempt}));
-            }
+            on_event(&json!({"type":"boid.request_start","http_attempt":http_attempt}));
             #[cfg(test)]
             self.test_handoff_mark("http_send");
             let sent = request
@@ -373,6 +376,9 @@ impl Client {
             }
             let status = response.status();
             let advised = retry_after(response.headers(), SystemTime::now());
+            on_event(&json!({"type":"boid.provider_response_headers",
+                "http_attempt":http_attempt,"http_status":status.as_u16(),
+                "request_id":request_id}));
             let request_id = request_id.as_deref().unwrap_or("unavailable");
             let mut terminal_event = None;
             let mut output_started = false;
@@ -1155,6 +1161,7 @@ mod tests {
             }
             let captured = client.config();
             client.cyber_access_program = Some("changed-server-default".into());
+            let mut event_types = Vec::new();
             client
                 .respond_with(
                     &[] as &[Value],
@@ -1162,11 +1169,17 @@ mod tests {
                     "captured-model",
                     "captured-instructions",
                     &captured,
-                    |_| {},
+                    |event| event_types.push(event["type"].as_str().unwrap_or("").to_owned()),
                 )
                 .await
                 .unwrap();
+            assert_eq!(event_types[0], "boid.request_start");
+            assert!(event_types.contains(&"boid.provider_response_headers".to_owned()));
             let replay = requests.recv().await.unwrap();
+            let mut expected = request_metadata("captured-model", "captured-instructions",
+                &json!([]), &captured).unwrap();
+            expected["input"] = json!([]);
+            assert_eq!(replay, expected);
             assert_eq!(replay["model"], "captured-model");
             assert_eq!(replay["instructions"], "captured-instructions");
             assert_eq!(replay["reasoning"], request["reasoning"]);

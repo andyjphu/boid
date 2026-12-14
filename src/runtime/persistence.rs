@@ -6,6 +6,7 @@ use std::sync::{Condvar, Weak};
 
 const CAPACITY: usize = 16;
 const ARCHIVE_CAPACITY: usize = 16;
+pub(super) const OBSERVATION_CAPACITY: usize = 32;
 pub(super) const DELTA_BYTES: usize = 64 * 1024;
 // Allow for JSON escaping, field names and the largest sequence number.
 pub(super) fn delta_bytes(entry: &str, text: &str) -> usize {
@@ -20,6 +21,7 @@ type SkillSnapshot = (crate::skills::Skills, Option<String>);
 pub(super) enum Operation {
     Snapshot(Box<Record>),
     Delta(Delta),
+    Observation(Value),
     Context(u64, Box<Record>),
     Clear(String, Box<Record>),
     #[cfg(test)]
@@ -29,9 +31,17 @@ impl Operation {
     fn is_archive(&self) -> bool {
         matches!(self, Self::Context(..) | Self::Clear(..))
     }
+    fn archive_slot(&self) -> bool {
+        if self.is_archive() { return true }
+        // The test writer gate occupies one retained slot while recording is
+        // held, matching the quota exercised by context-archive fixtures.
+        #[cfg(test)]
+        if matches!(self, Self::Gate(..)) { return true }
+        false
+    }
     fn retained(&self) -> bool {
         match self {
-            Self::Context(..) | Self::Clear(..) => true,
+            Self::Context(..) | Self::Clear(..) | Self::Observation(..) => true,
             #[cfg(test)]
             Self::Gate(..) => true,
             _ => false,
@@ -52,6 +62,8 @@ struct Progress {
     // Includes queued operations and the one currently being written.
     used: usize,
     archives: usize,
+    observations: usize,
+    trace_dropped: bool,
     delta_bytes: usize,
     running: bool,
     queue: VecDeque<(u64, Operation)>,
@@ -62,6 +74,7 @@ struct Progress {
     durable: Option<Record>,
     journal_bytes: u64,
     journal_events: u64,
+    trace_failed: bool,
 }
 type Shared = Arc<(Mutex<Progress>, Condvar)>;
 
@@ -180,9 +193,14 @@ impl Lane {
         if let Some(error) = &progress.error {
             bail!("Session persistence failed: {error}");
         }
-        let retained = operation.retained();
-        if retained && progress.archives >= ARCHIVE_CAPACITY {
+        let archive = operation.archive_slot();
+        let observation = matches!(operation, Operation::Observation(_));
+        if archive && progress.archives >= ARCHIVE_CAPACITY {
             bail!("Context recording is catching up; retry this archive request shortly.");
+        }
+        if observation && progress.observations >= OBSERVATION_CAPACITY {
+            progress.trace_dropped = true;
+            bail!("Conversation trace observation queue is full; trace marked incomplete.");
         }
         // Only the final state in this recording segment is needed. Its full
         // transcript preserves every entry, while FIFO archives remain boundaries.
@@ -200,9 +218,8 @@ impl Lane {
         self.revision += 1;
         progress.used += 1;
         progress.delta_bytes += bytes;
-        if retained {
-            progress.archives += 1;
-        }
+        if archive { progress.archives += 1; }
+        if observation { progress.observations += 1; }
         permit.slots -= 1;
         permit.delta_bytes = 0;
         progress.queue.push_back((self.revision, operation));
@@ -221,9 +238,8 @@ impl Lane {
                 progress.queue.pop_back();
                 progress.used -= 1;
                 progress.delta_bytes -= bytes;
-                if retained {
-                    progress.archives -= 1;
-                }
+                if archive { progress.archives -= 1; }
+                if observation { progress.observations -= 1; }
                 progress.running = false;
                 self.revision -= 1;
                 permit.slots += 1;
@@ -269,31 +285,68 @@ impl Lane {
     }
 }
 
+fn note_dropped_observations(hub: Option<&Hub>, id: &str, shared: &Shared,
+                             durable: &Option<Record>, trace_failed: &mut bool) {
+    let dropped = {
+        let mut progress = shared.0.lock().unwrap();
+        std::mem::take(&mut progress.trace_dropped)
+    };
+    if !dropped { return }
+    if let (Some(hub), Some(record)) = (hub, durable) {
+        if !*trace_failed {
+            let marker = json!({"timestamp":Hub::timestamp_now(),"event":{
+                "type":"boid.trace_gap","reason":"provider_observation_queue_full",
+                "position":"unknown_within_current_journal_seq"}});
+            if let Err(error) = trace::observation(&hub.0.store, id, record, &marker) {
+                eprintln!("Cannot append trace overflow marker for {id}: {error:#}");
+                *trace_failed = true;
+            }
+        }
+        if let Err(error) = hub.0.store.mark_trace_status(id, "incomplete", record.journal_seq) {
+            eprintln!("Cannot persist dropped trace-observation status for {id}: {error:#}");
+        }
+    }
+}
+
 fn drain(owner: Weak<Inner>, id: String, shared: Shared) {
-    let (mut skills, mut durable, mut journal_bytes, mut journal_events) = {
+    let (mut skills, mut durable, mut journal_bytes, mut journal_events, mut trace_failed) = {
         let mut state = shared.0.lock().unwrap();
         (
             state.skills.take(),
             state.durable.take(),
             state.journal_bytes,
             state.journal_events,
+            state.trace_failed,
         )
     };
     loop {
-        let (mut revision, operation) = {
+        let next = {
             let mut progress = shared.0.lock().unwrap();
-            let Some(next) = progress.queue.pop_front() else {
-                progress.skills = skills;
-                progress.durable = durable;
-                progress.journal_bytes = journal_bytes;
-                progress.journal_events = journal_events;
-                progress.running = false;
-                shared.1.notify_all();
-                return;
-            };
-            next
+            if progress.queue.is_empty() && progress.trace_dropped {
+                None
+            } else {
+                let Some(next) = progress.queue.pop_front() else {
+                    progress.skills = skills;
+                    progress.durable = durable;
+                    progress.journal_bytes = journal_bytes;
+                    progress.journal_events = journal_events;
+                    progress.trace_failed = trace_failed;
+                    progress.running = false;
+                    shared.1.notify_all();
+                    return;
+                };
+                Some(next)
+            }
         };
-        let retained = operation.retained();
+        let Some((mut revision, operation)) = next else {
+            // An observation can be rejected after the previous operation's
+            // gap check, just before the writer finds an empty queue.
+            let hub = owner.upgrade().map(Hub);
+            note_dropped_observations(hub.as_ref(), &id, &shared, &durable, &mut trace_failed);
+            continue;
+        };
+        let archive = operation.archive_slot();
+        let observation = matches!(operation, Operation::Observation(_));
         let mut count = 1;
         let mut bytes = operation.delta_bytes();
         let hub = owner.upgrade().map(Hub);
@@ -319,11 +372,29 @@ fn drain(owner: Weak<Inner>, id: String, shared: Shared) {
                                 .checked_add(1)
                                 .context("Journal sequence overflow")?;
                             let event = journal::Event::checkpoint(previous, &mut record)?;
-                            journal_bytes += hub.0.store.append_events(&id, &[event])?;
+                            journal_bytes += hub.0.store.append_events(&id, &[&event])?;
+                            if !trace_failed {
+                                if let Err(error) = trace::event(&hub.0.store, &id, &event)
+                                    .or_else(|_| trace::snapshot(&hub.0.store, &id, previous)
+                                        .and_then(|()| trace::event(&hub.0.store, &id, &event))) {
+                                    eprintln!("Conversation trace incomplete for {id}: {error:#}");
+                                    trace_failed = true;
+                                    if let Err(error) = hub.0.store.mark_trace_status(&id, "incomplete", record.journal_seq) {
+                                        eprintln!("Cannot persist trace status for {id}: {error:#}");
+                                    }
+                                }
+                            }
                             journal_events += 1;
                         } else {
                             // Durable version fence precedes the first append.
                             hub.save_record(&id, &mut record)?;
+                            if let Err(error) = trace::snapshot(&hub.0.store, &id, &record) {
+                                if !trace_failed { eprintln!("Conversation trace incomplete for {id}: {error:#}"); }
+                                trace_failed = true;
+                                if let Err(error) = hub.0.store.mark_trace_status(&id, "incomplete", record.journal_seq) {
+                                    eprintln!("Cannot persist trace status for {id}: {error:#}");
+                                }
+                            } else { trace_failed = false; }
                         }
                         hub.mark_durable(&id, &record);
                         skills = Some((
@@ -374,16 +445,50 @@ fn drain(owner: Weak<Inner>, id: String, shared: Shared) {
                             events.push(journal::Event {
                                 seq: sequence,
                                 base,
+                                timestamp: delta.timestamp.clone(),
                                 change: journal::Change::Delta { delta },
                             });
                         }
                         journal_bytes += hub.0.store.append_events(&id, &events)?;
                         journal_events += events.len() as u64;
                         for event in events {
+                            let logged = if trace_failed { Ok(()) } else {
+                                trace::event(&hub.0.store, &id, &event)
+                                    .or_else(|_| trace::snapshot(&hub.0.store, &id, record)
+                                        .and_then(|()| trace::event(&hub.0.store, &id, &event)))
+                            };
+                            let event_seq = event.seq;
                             event.apply(record)?;
+                            if let Err(error) = logged {
+                                eprintln!("Conversation trace incomplete for {id}: {error:#}");
+                                trace_failed = true;
+                                if let Err(error) = hub.0.store.mark_trace_status(&id, "incomplete", event_seq) {
+                                    eprintln!("Cannot persist trace status for {id}: {error:#}");
+                                }
+                            }
                         }
                         Ok(())
                     })()
+                }
+                Operation::Observation(value) => {
+                    if !trace_failed {
+                        let recorded = durable.as_ref().context("Observation before first durable checkpoint")
+                            .and_then(|record| trace::observation(&hub.0.store, &id, record, &value));
+                        if let Err(error) = recorded {
+                            eprintln!("Conversation trace provider observation missing for {id}: {error:#}");
+                            trace_failed = true;
+                            let seq = durable.as_ref().map_or(0, |record| record.journal_seq);
+                            if let Err(error) = hub.0.store.mark_trace_status(&id, "incomplete", seq) {
+                                eprintln!("Cannot persist trace status for {id}: {error:#}");
+                            }
+                        } else if value["event"]["type"] == "boid.trace_gap" {
+                            let seq = durable.as_ref().map_or(0, |record| record.journal_seq);
+                            if let Err(error) = hub.0.store.mark_trace_status(&id, "incomplete", seq) {
+                                eprintln!("Cannot persist trace gap status for {id}: {error:#}");
+                            }
+                        }
+                    }
+                    Ok(())
                 }
                 Operation::Context(attempt, mut record) => {
                     let result = hub
@@ -426,7 +531,9 @@ fn drain(owner: Weak<Inner>, id: String, shared: Shared) {
                 .queue
                 .retain(|(_, operation)| operation.is_archive());
             progress.used = progress.queue.len() + usize::from(progress.failed_archive.is_some());
-            progress.archives = progress.used;
+            progress.archives = progress.queue.iter().filter(|(_, op)| op.archive_slot()).count()
+                + usize::from(progress.failed_archive.is_some());
+            progress.observations = progress.queue.iter().filter(|(_, op)| matches!(op, Operation::Observation(_))).count();
             progress.delta_bytes = 0;
             progress.running = false;
             shared.1.notify_all();
@@ -436,6 +543,30 @@ fn drain(owner: Weak<Inner>, id: String, shared: Shared) {
         // only occurs when the single server-wide compactor is free.
         if journal_bytes >= 8 * 1024 * 1024 || journal_events >= 256 {
             if let (Some(hub), Some(record)) = (&hub, &durable) {
+                // Flush the sidecar if possible. A broken sidecar must not
+                // grow the authoritative journal without bound: the snapshot
+                // still permits later recovery with an explicit trace gap.
+                let trace_result = trace::snapshot(&hub.0.store, &id, record)
+                    .and_then(|()| hub.0.store.flush_trace(&id));
+                match trace_result {
+                    Ok(()) => {
+                        if trace_failed {
+                            if let Err(error) = hub.0.store.mark_trace_status(&id, "recovered_with_gap", record.journal_seq) {
+                                eprintln!("Cannot persist trace status for {id}: {error:#}");
+                            }
+                        }
+                        trace_failed = false;
+                    }
+                    Err(error) => {
+                        if !trace_failed {
+                            eprintln!("Conversation trace incomplete before journal compaction for {id}: {error:#}");
+                            if let Err(error) = hub.0.store.mark_trace_status(&id, "incomplete", record.journal_seq) {
+                                eprintln!("Cannot persist trace status for {id}: {error:#}");
+                            }
+                        }
+                        trace_failed = true;
+                    }
+                }
                 match journal::compact(hub, &id, record) {
                     Ok(true) => {
                         journal_bytes = 0;
@@ -446,14 +577,14 @@ fn drain(owner: Weak<Inner>, id: String, shared: Shared) {
                 }
             }
         }
+        note_dropped_observations(hub.as_ref(), &id, &shared, &durable, &mut trace_failed);
         // Release the state-directory owner before signaling completion.
         drop(hub);
         let mut progress = shared.0.lock().unwrap();
         progress.completed = revision;
         progress.used -= count;
-        if retained {
-            progress.archives -= 1;
-        }
+        if archive { progress.archives -= 1; }
+        if observation { progress.observations -= 1; }
         progress.delta_bytes -= bytes;
         shared.1.notify_all();
     }

@@ -55,7 +55,7 @@ impl Hub {
                 let is_source = id == source;
                 let was_stopped = data.sessions[&id].record.paused;
                 let entry = Entry {
-                    id: message_id.clone(), kind: "user".into(),
+                    id: message_id.clone(), kind: "user".into(), timestamp: Some(Self::timestamp_now()),
                     text: (if is_source { command_text.to_owned() } else {
                         format!("{command_text} (sent from {source_name} ({source}))")
                     }).into(), images: vec![], replaces: None, input_batch: None,
@@ -96,7 +96,7 @@ impl Hub {
             }
             let message_id = Uuid::new_v4().to_string();
             self.update_locked(&mut data, source, None, |r| {
-                r.view.entries.push(Entry { id: message_id.clone(), kind: "user".into(),
+                r.view.entries.push(Entry { id: message_id.clone(), kind: "user".into(), timestamp: Some(Self::timestamp_now()),
                     text: command_text.to_owned().into(), images: vec![], replaces: None, input_batch: None });
                 r.view.entries.push(Self::make_entry("notice", notice.clone()));
                 Ok(())

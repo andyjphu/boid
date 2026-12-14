@@ -85,6 +85,11 @@ impl Plan {
             current,
         }
     }
+    pub(crate) fn trace_summary(&self) -> Value {
+        json!({"enabled":self.enabled,
+            "previous":self.previous.map(|(item,block)| json!({"item":item,"block":block})),
+            "current":self.current.as_ref().map(|b| json!({"item":b.item,"block":b.block}))})
+    }
     pub fn next(&self) -> Option<Boundary> {
         self.current.clone()
     }
