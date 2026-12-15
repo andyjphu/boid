@@ -3715,7 +3715,9 @@ function attachTerminal(info) {
   let controller = false;
   let replaying = true;
   let wantsControl = false;
-  let rendering = Promise.resolve();
+  let renderQueue = [];
+  let renderHead = 0;
+  let rendering = false;
   let clipboardRevision = 0;
   let pendingClipboard = null;
   const canCopy = () => !closed && !replaying && controller && socket?.readyState === WebSocket.OPEN;
@@ -3835,12 +3837,82 @@ function attachTerminal(info) {
     const size = fit.proposeDimensions();
     if (size) send({ type: "resize", cols: Math.max(1, Math.min(500, size.cols)), rows: Math.max(1, Math.min(500, size.rows)) });
   }
+  async function renderMessages() {
+    if (rendering) return;
+    rendering = true;
+    try {
+      while (renderHead < renderQueue.length) {
+        const item = renderQueue[renderHead++];
+        if (socket !== item.socket || closed) continue;
+        if (item.data instanceof ArrayBuffer) {
+          const chunks = [new Uint8Array(item.data)];
+          let bytes = chunks[0].byteLength;
+          while (renderHead < renderQueue.length) {
+            const next = renderQueue[renderHead];
+            if (next.socket !== item.socket || !(next.data instanceof ArrayBuffer)
+                || bytes + next.data.byteLength > 64 * 1024) break;
+            chunks.push(new Uint8Array(next.data));
+            bytes += next.data.byteLength;
+            renderHead++;
+          }
+          const joined = new Uint8Array(bytes);
+          let offset = 0;
+          for (const chunk of chunks) { joined.set(chunk, offset); offset += chunk.byteLength; }
+          await new Promise(resolve => term.write(joined, resolve));
+        } else {
+          const message = item.message;
+          if (message.type === "paste_image" || message.type === "paste_image_error") {
+            if (pendingImageUpload?.socket === item.socket) {
+              const pending = pendingImageUpload; pendingImageUpload = null;
+              if (message.type === "paste_image") pending.resolve(message.path);
+              else pending.reject(new Error(message.message || 'Image paste failed.'));
+            }
+            continue;
+          }
+          if (message.type === "name") ui.setName(message.name);
+          if (message.type === "hello") clientId = message.id;
+          if (message.type === "replay_start") {
+            replaying = true;
+            clearPendingCopy();
+            term.options.disableStdin = true;
+            term.reset();
+          }
+          if (message.type === "resize") term.resize(message.cols, message.rows);
+          if (message.type === "replay_end") {
+            replaying = false;
+            if (wantsControl) { wantsControl = false; send({ type: "control" }); }
+          }
+          if (message.type === "control") {
+            controller = message.id === clientId;
+            if (!controller) { clearPendingCopy(); cancelImageUpload(); }
+            term.options.disableStdin = replaying || !controller;
+            resize();
+          }
+        }
+        if (renderHead > 256 && renderHead * 2 >= renderQueue.length) {
+          renderQueue = renderQueue.slice(renderHead);
+          renderHead = 0;
+        }
+      }
+      renderQueue = [];
+      renderHead = 0;
+    } catch (error) {
+      renderQueue = [];
+      renderHead = 0;
+      showError(ui.error, error);
+    } finally {
+      rendering = false;
+      if (renderHead < renderQueue.length) renderMessages();
+    }
+  }
   function connect() {
     if (closed) return;
     clearPendingCopy();
     cancelImageUpload();
     clearTimeout(retry);
     if (socket) { socket.onclose = null; socket.close(); }
+    renderQueue = [];
+    renderHead = 0;
     ui.status.textContent = "";
     ui.pane.classList.add("disconnected");
     term.options.disableStdin = true;
@@ -3855,41 +3927,20 @@ function attachTerminal(info) {
       ui.error.hidden = true;
     };
     socket.onmessage = event => {
-      rendering = rendering.then(async () => {
-        if (socket !== connectedSocket || closed) return;
-        if (event.data instanceof ArrayBuffer) {
-          await new Promise(resolve => term.write(new Uint8Array(event.data), resolve));
-          return;
-        }
-        const message = JSON.parse(event.data);
-        if (message.type === "paste_image" || message.type === "paste_image_error") {
-          if (pendingImageUpload?.socket === connectedSocket) {
-            const pending = pendingImageUpload; pendingImageUpload = null;
-            if (message.type === "paste_image") pending.resolve(message.path);
-            else pending.reject(new Error(message.message || 'Image paste failed.'));
-          }
-          return;
-        }
-        if (message.type === "name") ui.setName(message.name);
-        if (message.type === "hello") clientId = message.id;
+      let message;
+      if (!(event.data instanceof ArrayBuffer)) {
+        try { message = JSON.parse(event.data); }
+        catch (error) { showError(ui.error, error); return; }
+        // A fresh replay replaces all older terminal output. Skip any queued
+        // frames that were already obsolete when the replay arrived.
         if (message.type === "replay_start") {
-          replaying = true;
-          clearPendingCopy();
-          term.options.disableStdin = true;
-          term.reset();
+          renderQueue = renderQueue.slice(renderHead).filter(item =>
+            ["hello", "name", "paste_image", "paste_image_error"].includes(item.message?.type));
+          renderHead = 0;
         }
-        if (message.type === "resize") term.resize(message.cols, message.rows);
-        if (message.type === "replay_end") {
-          replaying = false;
-          if (wantsControl) { wantsControl = false; send({ type: "control" }); }
-        }
-        if (message.type === "control") {
-          controller = message.id === clientId;
-          if (!controller) { clearPendingCopy(); cancelImageUpload(); }
-          term.options.disableStdin = replaying || !controller;
-          resize();
-        }
-      }).catch(error => showError(ui.error, error));
+      }
+      renderQueue.push({ socket: connectedSocket, data: event.data, message });
+      renderMessages();
     };
     socket.onclose = async () => {
       if (closed) return;

@@ -374,7 +374,8 @@ impl Journal {
         // Serialize in memory: JSON byte arrays otherwise cause a filesystem
         // write per number/delimiter, which stalls cross-VM bind mounts.
         temporary.write_all(&bytes)?;
-        temporary.as_file().sync_data()?;
+        // The live PTY reader also calls compact(). Syncing here stalls PTY
+        // output on cross-VM filesystems; explicit checkpoints sync below.
         temporary.persist(&self.path).map_err(|error| error.error)?;
         self.file = OpenOptions::new().append(true).open(&self.path)?;
         self.bytes = self.file.metadata()?.len();
@@ -740,10 +741,9 @@ impl Terminal {
 
     fn checkpoint(&self) -> anyhow::Result<()> {
         let output = self.output.lock().unwrap();
-        self.journal
-            .lock()
-            .unwrap()
-            .compact(&self.summary(), &output)?;
+        let mut journal = self.journal.lock().unwrap();
+        journal.compact(&self.summary(), &output)?;
+        journal.file.sync_data()?;
         Ok(())
     }
 
