@@ -265,7 +265,7 @@ mod tests {
         hub.close(&implicit.id).await.unwrap();
         let removed = hub.remove_empty_screen(1).unwrap();
         assert_eq!(removed["order"], json!([3, 2]));
-        assert_eq!(removed["activity"]["3"], json!({"total":0,"working":0}));
+        assert_eq!(removed["activity"]["3"], json!({"total":0,"working":0,"pending_questions":0}));
         hub.shutdown().await;
         drop(hub);
         let restored = Hub::open(Client::test_client(), state.path().into()).unwrap();
@@ -304,14 +304,14 @@ mod tests {
         let activity = events.try_recv().unwrap();
         assert_eq!(activity["type"], "screen_activity");
         assert!(hub.screen_event(&activity, Some(2)));
-        assert_eq!(activity["activity"]["1"], json!({"total":1,"working":1}));
+        assert_eq!(activity["activity"]["1"], json!({"total":1,"working":1,"pending_questions":0}));
         let moved = hub.move_pane(&format!("agent:{}", first.id), 2).unwrap();
-        assert_eq!(moved["activity"]["1"], json!({"total":0,"working":0}));
-        assert_eq!(moved["activity"]["2"], json!({"total":2,"working":1}));
+        assert_eq!(moved["activity"]["1"], json!({"total":0,"working":0,"pending_questions":0}));
+        assert_eq!(moved["activity"]["2"], json!({"total":2,"working":1,"pending_questions":0}));
         hub.status(&first.id, "idle");
-        assert_eq!(hub.screens()["activity"]["2"], json!({"total":2,"working":0}));
+        assert_eq!(hub.screens()["activity"]["2"], json!({"total":2,"working":0,"pending_questions":0}));
         hub.close(&first.id).await.unwrap();
-        assert_eq!(hub.screens()["activity"]["2"], json!({"total":1,"working":0}));
+        assert_eq!(hub.screens()["activity"]["2"], json!({"total":1,"working":0,"pending_questions":0}));
         hub.shutdown().await;
     }
 }
