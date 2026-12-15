@@ -1,4 +1,5 @@
 use crate::runtime::Hub as Catalog;
+use anyhow::{Context, ensure};
 use axum::{
     Json, Router,
     extract::{
@@ -1182,6 +1183,59 @@ async fn close(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// The browser can see Mac clipboard images; a remote TUI cannot. Save each
+// explicitly pasted image as a private file that Claude Code can read by path.
+// Never use a shared server clipboard or put image bytes in terminal replay.
+fn save_pasted_image(terminal: &Terminal, client: &str, bytes: &[u8]) -> anyhow::Result<String> {
+    ensure!(bytes.len() <= crate::images::MAX_IMAGE_BYTES, "Image exceeds 10 MiB.");
+    // The websocket owns its random client_id. No viewer-supplied HTTP header
+    // can impersonate a controller whose ID is visible in replay/broadcast.
+    ensure!(terminal.running.load(Ordering::SeqCst)
+        && terminal.output.lock().unwrap().controller.as_deref() == Some(client),
+        "Only the controlling live terminal can paste an image.");
+    let (mime, extension) = match image::guess_format(bytes)? {
+        image::ImageFormat::Png => ("image/png", "png"),
+        image::ImageFormat::Jpeg => ("image/jpeg", "jpg"),
+        image::ImageFormat::WebP => ("image/webp", "webp"),
+        _ => anyhow::bail!("Paste a PNG, JPEG, or WebP image."),
+    };
+    crate::images::validate(mime, bytes)?;
+    let directory = terminal.journal.lock().unwrap().path.parent()
+        .context("Terminal state directory missing")?.join("pastes").join(&terminal.id);
+    let parent = directory.parent().context("Missing private terminal image directory")?;
+    private_paste_directory(parent)?;
+    private_paste_directory(&directory)?;
+    let target = directory.join(format!("{}.{}", uuid::Uuid::new_v4(), extension));
+    let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    let controller = terminal.output.lock().unwrap();
+    ensure!(terminal.running.load(Ordering::SeqCst)
+        && controller.controller.as_deref() == Some(client),
+        "Terminal control changed during image upload.");
+    file.persist_noclobber(&target).map_err(|error| error.error)?;
+    drop(controller);
+    File::open(&directory)?.sync_all()?;
+    let absolute = target.canonicalize()?.to_str()
+        .context("Image path is not valid UTF-8")?.to_owned();
+    ensure!(!absolute.chars().any(char::is_control), "Image path contains control characters.");
+    Ok(absolute)
+}
+
+fn private_paste_directory(path: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {},
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            ensure!(fs::symlink_metadata(path)?.file_type().is_dir(),
+                "Image directory is not a regular directory.");
+        },
+        Err(error) => return Err(error.into()),
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
 async fn connect(
     State(hub): State<TerminalHub>,
     Path(id): Path<String>,
@@ -1190,7 +1244,7 @@ async fn connect(
 ) -> Result<Response, Error> {
     let terminal = hub.find(&id)?;
     Ok(ws
-        .max_message_size(64 * 1024)
+        .max_message_size(crate::images::MAX_IMAGE_BYTES)
         .on_upgrade(move |socket| connected(terminal, socket, lease)))
 }
 
@@ -1242,9 +1296,34 @@ async fn connected_inner(terminal: Arc<Terminal>, mut socket: WebSocket, client_
             },
             incoming = socket.recv() => {
                 let Some(Ok(message)) = incoming else { break };
-                let Message::Text(text) = message else {
-                    if matches!(message, Message::Close(_)) { break }
-                    continue;
+                let text = match message {
+                    Message::Binary(bytes) => {
+                        if terminal.output.lock().unwrap().controller.as_deref() != Some(&client_id)
+                            || !terminal.running.load(Ordering::SeqCst) {
+                            let reply = serde_json::json!({"type":"paste_image_error",
+                                "message":"Only the controlling live terminal can paste an image."});
+                            if socket.send(Message::Text(reply.to_string().into())).await.is_err() { break }
+                            continue;
+                        }
+                        let saving = terminal.clone();
+                        let owner = client_id.clone();
+                        let result = tokio::task::spawn_blocking(move ||
+                            save_pasted_image(&saving, &owner, &bytes)).await;
+                        let reply = match result {
+                            Ok(Ok(path)) => serde_json::json!({"type":"paste_image","path":path}),
+                            Ok(Err(error)) => serde_json::json!({"type":"paste_image_error","message":error.to_string()}),
+                            Err(error) => serde_json::json!({"type":"paste_image_error","message":error.to_string()}),
+                        };
+                        if socket.send(Message::Text(reply.to_string().into())).await.is_err() { break }
+                        continue;
+                    }
+                    Message::Text(text) if text.len() <= 64 * 1024 => text,
+                    Message::Text(_) => {
+                        if socket.send(Message::Text(serde_json::json!({"error":"Terminal text exceeds 64 KiB."}).to_string().into())).await.is_err() { break }
+                        continue;
+                    },
+                    Message::Close(_) => break,
+                    _ => continue,
                 };
                 let result = match serde_json::from_str::<Input>(&text) {
                     Ok(Input::Input { data }) => {
@@ -1332,6 +1411,36 @@ fn internal(error: impl std::fmt::Display) -> Error {
 mod persistence_tests {
     use super::*;
     use crate::api::Client;
+
+    #[tokio::test]
+    async fn terminal_image_paste_binds_live_socket_owner_and_keeps_private_original() {
+        use std::os::unix::fs::PermissionsExt;
+        let repository = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let catalog = Catalog::new(Client::test_client()).unwrap();
+        let hub = TerminalHub::open(repository.path().to_path_buf(), state.path().into(), catalog).unwrap();
+        let Json(created) = create(State(hub.clone()), Query(ScreenQuery::default()),
+            Json(Create { cwd: None, cols: None, rows: None })).await.unwrap();
+        let image = crate::images::fixture_png();
+        let terminal = hub.find(&created.id).unwrap();
+        assert!(save_pasted_image(&terminal, "viewer", &image).is_err());
+        terminal.output.lock().unwrap().controller = Some("controller".into());
+        // A viewer learns the controller's ID in the broadcast but can only
+        // send binary image bytes on its own websocket, whose owner is viewer.
+        assert!(save_pasted_image(&terminal, "viewer", &image).is_err());
+        assert!(save_pasted_image(&terminal, "controller", b"not an image").is_err());
+        assert!(save_pasted_image(&terminal, "controller",
+            &vec![0; crate::images::MAX_IMAGE_BYTES + 1]).is_err());
+        let path = std::path::PathBuf::from(save_pasted_image(&terminal, "controller", &image).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), image);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(!terminal.output.lock().unwrap().history.iter().any(|event|
+            matches!(event, TerminalEvent::Data(bytes) if bytes == &image)));
+        terminal.output.lock().unwrap().controller = Some("viewer".into());
+        assert!(save_pasted_image(&terminal, "controller", &image).is_err());
+        hub.shutdown().await.unwrap();
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
