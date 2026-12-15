@@ -112,6 +112,19 @@ fn used(output: Value, total: u64) -> Value {
     json!({"output":output,"usage":{"input_tokens":total-1,"output_tokens":1}})
 }
 
+#[test]
+fn mini_default_does_not_change_saved_or_legacy_preferences() {
+    let session = Session::new("test".into(), "base".into(), json!([]), "identity".into());
+    let mut saved = serde_json::to_value(&session).unwrap();
+    assert_eq!(saved["auto_oai_compact_mini"], true);
+    saved["auto_oai_compact_mini"] = json!(false);
+    let restored: Session = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(serde_json::to_value(restored).unwrap()["auto_oai_compact_mini"], false);
+    saved.as_object_mut().unwrap().remove("auto_oai_compact_mini");
+    let restored: Session = serde_json::from_value(saved).unwrap();
+    assert_eq!(serde_json::to_value(restored).unwrap()["auto_oai_compact_mini"], false);
+}
+
 #[tokio::test]
 async fn auto_compaction_threshold_idle_turn_and_persistent_preference() {
     let mut mock = Mock::new().await;
@@ -125,10 +138,14 @@ async fn auto_compaction_threshold_idle_turn_and_persistent_preference() {
     let view = create(&hub, work.path(), "");
     let other = create(&hub, work.path(), "");
     assert_eq!(engine(&hub, &view.id)["auto_oai_compact"], false);
+    assert_eq!(engine(&hub, &view.id)["auto_oai_compact_mini"], true);
+    assert_eq!(engine(&hub, &other.id)["auto_oai_compact_mini"], true);
     hub.message(&view.id, "/auto-oai-compact".into()).unwrap();
     idle(&hub, &view.id, "idle").await;
     assert_eq!(engine(&hub, &view.id)["auto_oai_compact"], true);
+    assert_eq!(engine(&hub, &view.id)["auto_oai_compact_mini"], false);
     assert_eq!(engine(&hub, &other.id)["auto_oai_compact"], false);
+    assert_eq!(engine(&hub, &other.id)["auto_oai_compact_mini"], true);
     assert!(mock.requests.try_recv().is_err());
     hub.message(&view.id, "At threshold".into()).unwrap();
     let (_, request, release) = mock.request().await;
@@ -193,9 +210,9 @@ async fn mini_auto_compaction_threshold_switch_and_restart() {
         state.path().into(),
     )
     .unwrap();
-    let view = create(&hub, work.path(), "/auto-oai-compact-mini on");
-    idle(&hub, &view.id, "idle").await;
+    let view = create(&hub, work.path(), "");
     assert_eq!(engine(&hub, &view.id)["auto_oai_compact_mini"], true);
+    idle(&hub, &view.id, "idle").await;
     assert_eq!(engine(&hub, &view.id)["auto_oai_compact"], false);
     hub.message(&view.id, "At mini threshold".into()).unwrap();
     let (_, request, release) = mock.request().await;
@@ -254,7 +271,11 @@ async fn mini_auto_compaction_does_not_use_subscription_credentials() {
     let hub = Hub::new(Client::test_client_at(mock.endpoint.clone())).unwrap();
     let work = tempfile::tempdir().unwrap();
     let view = create(&hub, work.path(), "");
+    assert_eq!(engine(&hub, &view.id)["auto_oai_compact_mini"], true);
     use_subscription(&hub, &view.id);
+    hub.message(&view.id, "/auto-oai-compact-mini off".into()).unwrap();
+    idle(&hub, &view.id, "idle").await;
+    assert_eq!(engine(&hub, &view.id)["auto_oai_compact_mini"], false);
     hub.message(&view.id, "/auto-oai-compact-mini on".into())
         .unwrap();
     idle(&hub, &view.id, "idle").await;
@@ -332,6 +353,26 @@ fn use_subscription(hub: &Hub, id: &str) {
         .unwrap();
     group.credential_id = Some("fixture-subscription".into());
     group.credential_type = Some("chatgpt".into());
+}
+
+#[tokio::test]
+async fn new_agents_keep_mini_default_in_subscription_groups() {
+    let hub = Hub::new(Client::test_client()).unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let first = create(&hub, work.path(), "");
+    assert_eq!(engine(&hub, &first.id)["auto_oai_compact_mini"], true);
+    use_subscription(&hub, &first.id);
+    let group = hub.view(&first.id).unwrap().profile["pane_group_id"]
+        .as_str().unwrap().to_owned();
+    let second = hub.create_in_selected_group(Create {
+        name: "subscription-agent".into(),
+        cwd: work.path().to_string_lossy().into_owned(),
+        message: String::new(),
+    }, None, Some(&group)).unwrap();
+    assert_eq!(engine(&hub, &second.id)["auto_oai_compact_mini"], true);
+    let third = create(&hub, work.path(), "");
+    assert_eq!(engine(&hub, &third.id)["auto_oai_compact_mini"], true);
+    hub.shutdown().await;
 }
 
 #[tokio::test]

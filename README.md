@@ -164,8 +164,9 @@ records a notice when its refresh actually applies.
 `/auto-oai-compact` toggles automatic OpenAI compaction above 900,000
 reported context tokens. `/auto-oai-compact-mini` toggles the same compaction
 above 240,000 tokens; it does not change the model or endpoint. Each accepts
-`on` or `off`. Enabling one mode replaces the other. Both default off and the
-selected mode survives clears and restarts. On the API-key route, compaction
+`on` or `off`. Enabling one mode replaces the other. New agents start with mini
+on and standard off. Existing saved preferences remain unchanged, and explicit
+settings survive clears and restarts. On the API-key route, compaction
 starts after the last reported input plus output usage exceeds the threshold
 and pending tools finish. It preserves the transcript and archives the previous
 context in `sessions/compactions/`. A finished turn stays finished. Failure or
@@ -177,10 +178,11 @@ does not start paid compaction. Eligible agents may compact on a later model
 turn. Subscription credentials cannot use OpenAI compaction; each agent records
 its own result when the queued command applies.
 
-Enabling on subscription credentials makes no change and no API-key request.
-If an enabled agent switches to subscription credentials, automatic compaction
-turns off when next due. The 900K threshold leaves 150K tokens in the configured
-GPT-6 Sol window; 240K is an earlier preference. Newly added messages and tool
+Automatic compaction is unavailable on subscription credentials. An explicit
+`on` command there makes no change or API-key request. A new agent on a
+subscription pane has mini selected but cannot use it; Boid turns it off when
+next due. The 900K threshold leaves 150K tokens in the configured GPT-6 Sol
+window; 240K is an earlier preference. Newly added messages and tool
 results are not yet included in reported usage. Compaction itself still requires an input that fits the model
 window. See the [OpenAI compaction guide](https://developers.openai.com/api/docs/guides/compaction).
 
