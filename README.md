@@ -62,6 +62,17 @@ then press Command-C. Command-V pastes into the focused terminal; Control-C
 interrupts the terminal program. Clipboard-read requests from terminal programs
 are ignored. Remote copy is limited to 1 MiB. Terminal history still records
 PTY output, which can include encoded OSC 52 clipboard text.
+In Chrome, paste a PNG, JPEG, or WebP from your Mac into a focused, controlled
+terminal with Command-V (or Control-V when Chrome allows clipboard reads).
+Boid saves it under the server's private `terminals/pastes/<terminal-id>/`
+directory and inserts an editable absolute image path into the terminal prompt;
+it never submits the prompt. [Claude Code documents image paths as an input
+method](https://code.claude.com/docs/en/common-workflows#work-with-images).
+This is a path reference, not Claude Code's native clipboard image chip. A
+custom server state path containing spaces may need quoting or editing before
+Claude can read it. Images stay on the server until manually removed, including
+after the terminal closes; 10 MiB per image, eight images and 20 MiB per paste.
+Viewers cannot upload.
 For browser access without copying a server token, use
 [SSH-authorized passkey enrollment](docs/passkeys.md).
 

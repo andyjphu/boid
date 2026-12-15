@@ -3719,6 +3719,71 @@ function attachTerminal(info) {
   let clipboardRevision = 0;
   let pendingClipboard = null;
   const canCopy = () => !closed && !replaying && controller && socket?.readyState === WebSocket.OPEN;
+  const canPasteImage = canCopy;
+  let pendingImageUpload = null;
+  let imagePasteQueue = Promise.resolve();
+  function cancelImageUpload() {
+    pendingImageUpload?.reject(new Error('Terminal connection changed. Paste the image again.'));
+    pendingImageUpload = null;
+  }
+  function pasteTerminalImages(files) {
+    imagePasteQueue = imagePasteQueue.catch(() => {}).then(async () => {
+      if (!canPasteImage()) throw new Error('Take control of this terminal before pasting an image.');
+      if (files.length > 8 || files.some(file => !imageTypes.has(file.type) || !file.size || file.size > 10 * 1024 * 1024)
+          || files.reduce((size, file) => size + file.size, 0) > 20 * 1024 * 1024) {
+        throw new Error('Paste up to eight PNG, JPEG, or WebP images (10 MiB each, 20 MiB total).');
+      }
+      const originalSocket = socket;
+      const paths = [];
+      for (const file of files) {
+        if (!canPasteImage() || socket !== originalSocket) throw new Error('Terminal control changed. Paste the image again.');
+        const path = await new Promise((resolve, reject) => {
+          pendingImageUpload = { socket: originalSocket, resolve, reject };
+          try { originalSocket.send(file); }
+          catch (error) { pendingImageUpload = null; reject(error); }
+        });
+        if (typeof path !== 'string' || !path.startsWith('/') || /[\r\n]/.test(path)) {
+          throw new Error('Image upload returned no usable path.');
+        }
+        paths.push(path);
+      }
+      if (socket !== originalSocket || !canPasteImage()) throw new Error('Terminal control changed. Paste the image again.');
+      // Claude Code documents an absolute image path in a prompt. This adds
+      // only editable path text, with no clipboard text or Enter keystroke.
+      term.paste(` ${paths.join(' ')} `);
+      ui.error.hidden = true;
+    }).catch(error => showError(ui.error, error.message));
+  }
+  host.addEventListener('paste', event => {
+    const files = [...(event.clipboardData?.items || [])]
+      .filter(item => item.kind === 'file' && item.type.startsWith('image/'))
+      .map(item => item.getAsFile()).filter(Boolean);
+    if (!files.length) return;
+    event.preventDefault(); event.stopImmediatePropagation();
+    pasteTerminalImages(files);
+  }, true);
+  host.addEventListener('keydown', event => {
+    if (!event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'v'
+        || !canPasteImage() || !navigator.clipboard?.read) return;
+    event.preventDefault(); event.stopImmediatePropagation();
+    navigator.clipboard.read().then(async items => {
+      const files = [], text = [];
+      for (const item of items) {
+        if (item.types.includes('text/plain')) text.push(await (await item.getType('text/plain')).text());
+        const type = item.types.find(type => type.startsWith('image/'));
+        if (type) files.push(new File([await item.getType(type)], 'clipboard-image', { type }));
+      }
+      if (files.length) pasteTerminalImages(files);
+      else if (canPasteImage()) {
+        const plain = text.join('');
+        if (plain) term.paste(plain);
+        else send({ type: 'input', data: '\u0016' });
+      }
+    }).catch(() => {
+      if (canPasteImage()) send({ type: 'input', data: '\u0016' });
+      showError(ui.error, 'Chrome could not read the image. Try Command-V while the terminal is focused.');
+    });
+  }, true);
   function clearPendingCopy() {
     clipboardRevision++;
     pendingClipboard = null;
@@ -3773,6 +3838,7 @@ function attachTerminal(info) {
   function connect() {
     if (closed) return;
     clearPendingCopy();
+    cancelImageUpload();
     clearTimeout(retry);
     if (socket) { socket.onclose = null; socket.close(); }
     ui.status.textContent = "";
@@ -3796,6 +3862,14 @@ function attachTerminal(info) {
           return;
         }
         const message = JSON.parse(event.data);
+        if (message.type === "paste_image" || message.type === "paste_image_error") {
+          if (pendingImageUpload?.socket === connectedSocket) {
+            const pending = pendingImageUpload; pendingImageUpload = null;
+            if (message.type === "paste_image") pending.resolve(message.path);
+            else pending.reject(new Error(message.message || 'Image paste failed.'));
+          }
+          return;
+        }
         if (message.type === "name") ui.setName(message.name);
         if (message.type === "hello") clientId = message.id;
         if (message.type === "replay_start") {
@@ -3811,7 +3885,7 @@ function attachTerminal(info) {
         }
         if (message.type === "control") {
           controller = message.id === clientId;
-          if (!controller) clearPendingCopy();
+          if (!controller) { clearPendingCopy(); cancelImageUpload(); }
           term.options.disableStdin = replaying || !controller;
           resize();
         }
@@ -3821,6 +3895,7 @@ function attachTerminal(info) {
       if (closed) return;
       controller = false;
       replaying = true;
+      cancelImageUpload();
       clearPendingCopy();
       ui.pane.classList.add("disconnected");
       term.options.disableStdin = true;
@@ -3865,6 +3940,7 @@ function attachTerminal(info) {
     if (closed) return;
     closed = true;
     clearPendingCopy();
+    cancelImageUpload();
     clearTimeout(retry);
     socket?.close();
     observer.disconnect();

@@ -349,7 +349,7 @@ fn write_once(path: &Path, bytes: &[u8]) -> Result<()> {
     File::open(directory)?.sync_all()?;
     Ok(())
 }
-fn validate<'a>(mime: &'a str, bytes: &[u8]) -> Result<(&'a str, u32, u32)> {
+pub(crate) fn validate<'a>(mime: &'a str, bytes: &[u8]) -> Result<(&'a str, u32, u32)> {
     ensure!(
         !bytes.is_empty() && bytes.len() <= MAX_IMAGE_BYTES,
         "Images must contain 1 byte to 10 MiB."
