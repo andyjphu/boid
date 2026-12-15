@@ -129,6 +129,8 @@ pub struct Session {
     auto_oai_compact: bool,
     #[serde(default)]
     auto_oai_compact_mini: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_compact_preference_set: Option<bool>,
     #[serde(default)]
     compact_automatic: bool,
 }
@@ -344,6 +346,8 @@ impl Session {
             tools,
             ..Self::default()
         };
+        session.auto_oai_compact_mini = true;
+        session.auto_compact_preference_set = Some(false);
         session.user(identity);
         session
     }
@@ -459,6 +463,7 @@ impl Session {
             if automatic {
                 self.auto_oai_compact = false;
                 self.auto_oai_compact_mini = false;
+                self.auto_compact_preference_set = Some(true);
             }
             self.compact_automatic = false;
             self.compact_requested = false;

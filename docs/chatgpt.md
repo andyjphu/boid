@@ -101,7 +101,8 @@ No API-key compaction request is made as a fallback.
 `/auto-oai-compact` compacts above 900,000 reported context tokens.
 `/auto-oai-compact-mini` uses the same compaction endpoint above 240,000 tokens.
 Each command accepts `on` or `off`, and enabling one replaces the other mode.
-Neither command changes the model. Both are no-ops on subscription credentials,
+Mini is on by default for agents without a prior setting. Explicit settings
+survive server restarts. Neither command changes the model. Both are no-ops on subscription credentials,
 with an explanation in the transcript; neither changes the pane's credential.
 
 Credentials are stored under `$BOID_STATE_DIR/chatgpt` (by default
