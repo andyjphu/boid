@@ -3708,6 +3708,12 @@ function attachTerminal(info) {
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
   term.open(host);
+  // GPU renderer like VS Code; falls back to the DOM renderer if WebGL is unavailable or lost.
+  try {
+    const webgl = new WebglAddon.WebglAddon();
+    webgl.onContextLoss(() => webgl.dispose());
+    term.loadAddon(webgl);
+  } catch {}
   let socket;
   let closed = false;
   let retry;

@@ -294,6 +294,7 @@ async fn terminal_latency_fixture() {
                             | "vendor/xterm.js"
                             | "vendor/xterm.css"
                             | "vendor/addon-fit.js"
+                            | "vendor/addon-webgl.js"
                             | "vendor/markdown-it.min.js"
                     ) {
                         return axum::http::StatusCode::NOT_FOUND.into_response();

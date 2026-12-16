@@ -737,6 +737,9 @@ async fn asset(Path(path): Path<String>) -> Response {
         "vendor/addon-fit.js" => {
             bytes("text/javascript", include_bytes!("web/vendor/addon-fit.js"))
         }
+        "vendor/addon-webgl.js" => {
+            bytes("text/javascript", include_bytes!("web/vendor/addon-webgl.js"))
+        }
         "vendor/markdown-it.min.js" => bytes(
             "text/javascript",
             include_bytes!("web/vendor/markdown-it.min.js"),
