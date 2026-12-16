@@ -227,7 +227,13 @@ async fn serve_configured(
         "Boid server listening on {address}\nOpen http://{display_address}/#token={token}\nKeep this process running; closing the browser only disconnects its view."
     );
     let result = tokio::select! {
-        result = axum::serve(listener, router) => result,
+        // Terminal keystrokes and echoes are tiny frames; never hold them back for Nagle batching.
+        result = axum::serve(
+            axum::serve::ListenerExt::tap_io(listener, |tcp| {
+                let _ = tcp.set_nodelay(true);
+            }),
+            router,
+        ) => result,
         signal = tokio::signal::ctrl_c() => signal,
         _ = terminate() => Ok(()),
         _ = shutdown.notified() => Ok(()),

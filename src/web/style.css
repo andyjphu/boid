@@ -467,3 +467,7 @@ body.disconnected #screens { opacity: .45; }
 .image-preview { max-width: 90vw; max-height: 90vh; padding: 22px 8px 8px; background: #222; color: #ddd; border: 1px solid #555; }
 .image-preview > button { position: absolute; top: 1px; right: 3px; padding: 0 4px; background: transparent; border: 0; }
 .image-preview img { display: block; max-width: calc(90vw - 18px); max-height: calc(90vh - 32px); object-fit: contain; }
+
+.terminal-prediction-layer { position: absolute; inset: 0; pointer-events: none; z-index: 10; }
+.terminal-prediction { position: absolute; background: #1e1e1e; color: #d7d7d7; white-space: pre; overflow: hidden; }
+.terminal-prediction-cursor { position: absolute; background: #d7d7d7; }

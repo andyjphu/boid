@@ -3679,6 +3679,125 @@ function decodeOsc52Clipboard(data) {
   } catch { return null; }
 }
 
+// Local echo for typed characters, like VS Code's terminal typeahead. Each
+// printable key is drawn at the cursor at once and dropped when the program's
+// own echo lands on that cell. Predictions show only after the program has
+// echoed predictably; an echo that does not arrive within 1.5 s turns them off
+// until the next confirmed echo. The terminal buffer itself is never touched.
+const TYPEAHEAD_TIMEOUT_MS = 1500;
+function createTypeahead(term, screen) {
+  const layer = element("div", "terminal-prediction-layer");
+  layer.style.fontFamily = term.options.fontFamily;
+  layer.style.fontSize = `${term.options.fontSize}px`;
+  screen.append(layer);
+  let pending = [], trusted = false, frozen = false, expiry;
+  const core = term._core;
+  const cellSize = () => core?._renderService?.dimensions?.css?.cell;
+  // Match the colors the program draws there, e.g. Codex's shaded input row.
+  const color = (cell, foreground) => {
+    const colors = core?._themeService?.colors;
+    if (!colors) return "";
+    const rgb = foreground ? cell?.isFgRGB() : cell?.isBgRGB();
+    const palette = foreground ? cell?.isFgPalette() : cell?.isBgPalette();
+    const value = foreground ? cell?.getFgColor() : cell?.getBgColor();
+    if (rgb) return `#${value.toString(16).padStart(6, "0")}`;
+    if (palette) return colors.ansi[value]?.css || "";
+    return (foreground ? colors.foreground : colors.background).css;
+  };
+  const place = (node, x, row, size) => {
+    node.style.cssText = `left:${x * size.width}px;top:${row * size.height}px;width:${size.width}px;height:${size.height}px;line-height:${size.height}px`;
+  };
+  function draw() {
+    layer.replaceChildren();
+    const size = cellSize(), buffer = term.buffer.active;
+    if (!trusted || !pending.length || !size?.width) return;
+    for (const prediction of pending) {
+      const row = prediction.y - buffer.viewportY;
+      if (row < 0 || row >= term.rows) continue;
+      const glyph = element("span", "terminal-prediction", prediction.ch);
+      glyph.dataset.x = prediction.x;
+      glyph.dataset.y = prediction.y;
+      place(glyph, prediction.x, row, size);
+      glyph.style.color = prediction.fg;
+      glyph.style.background = prediction.bg;
+      layer.append(glyph);
+    }
+    const last = pending.at(-1), row = last.y - buffer.viewportY;
+    if (row >= 0 && row < term.rows) {
+      const caret = element("span", "terminal-prediction-cursor");
+      place(caret, last.x + 1, row, size);
+      layer.append(caret);
+    }
+  }
+  function schedule() {
+    clearTimeout(expiry);
+    if (pending.length) expiry = setTimeout(check, Math.max(0, TYPEAHEAD_TIMEOUT_MS - (performance.now() - pending[0].at)));
+  }
+  function reset(distrust = false) {
+    pending = [];
+    frozen = false;
+    clearTimeout(expiry);
+    if (distrust) trusted = false;
+    draw();
+  }
+  function input(data) {
+    // Only single printable ASCII keys; Enter, arrows, control keys, paste and IME
+    // text wait for the real echo, and stop new predictions until it arrives.
+    if (data.length !== 1 || data < " " || data > "~") {
+      if (pending.length) frozen = true;
+      return;
+    }
+    if (frozen) return;
+    const buffer = term.buffer.active;
+    if (buffer.viewportY !== buffer.baseY || core?.coreService?.isCursorHidden !== false) return;
+    const last = pending.at(-1);
+    const x = last ? last.x + 1 : buffer.cursorX;
+    const y = last ? last.y : buffer.baseY + buffer.cursorY;
+    if (x >= term.cols - 4) return;
+    const line = buffer.getLine(y);
+    const before = x > 0 ? line?.getCell(x - 1) : null;
+    const fg = last ? last.fg : color(before?.getChars().trim() ? before : null, true);
+    pending.push({ x, y, ch: data, at: performance.now(), fg, bg: color(line?.getCell(x), false) });
+    if (pending.length === 1) schedule();
+    draw();
+  }
+  function check() {
+    if (!pending.length) return;
+    // Claude Code hides the cursor while it redraws and Codex also brackets frames
+    // with synchronized output; a hidden cursor means the frame is half drawn.
+    if (core?.coreService?.isCursorHidden !== false) {
+      if (performance.now() - pending[0].at >= TYPEAHEAD_TIMEOUT_MS) reset(true);
+      else schedule();
+      return;
+    }
+    const buffer = term.buffer.active;
+    const cursorY = buffer.baseY + buffer.cursorY, cursorX = buffer.cursorX;
+    // Output above the prompt (a streaming reply) can move the input line.
+    if (cursorY !== pending[0].y && cursorX === pending[0].x) {
+      const shift = cursorY - pending[0].y;
+      for (const prediction of pending) prediction.y += shift;
+    }
+    let confirmed = -1;
+    pending.forEach((prediction, index) => {
+      const shown = buffer.getLine(prediction.y)?.getCell(prediction.x)?.getChars() ?? "";
+      const same = shown === prediction.ch || (prediction.ch === " " && shown === "");
+      if (same && (cursorY !== prediction.y || cursorX > prediction.x)) confirmed = index;
+    });
+    if (confirmed >= 0) {
+      trusted = true;
+      pending = pending.slice(confirmed + 1);
+    }
+    if (pending.length && performance.now() - pending[0].at >= TYPEAHEAD_TIMEOUT_MS) { reset(true); return; }
+    if (!pending.length) frozen = false;
+    schedule();
+    draw();
+  }
+  term.onResize(() => reset());
+  term.buffer.onBufferChange(() => reset());
+  term.onScroll(() => draw());
+  return { input, check, reset };
+}
+
 function attachTerminal(info) {
   if (!info.running || info.archived) return;
   const id = String(info.id);
@@ -3708,6 +3827,7 @@ function attachTerminal(info) {
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
   term.open(host);
+  const typeahead = createTypeahead(term, host.querySelector(".xterm-screen"));
   // GPU renderer like VS Code; falls back to the DOM renderer if WebGL is unavailable or lost.
   try {
     const webgl = new WebglAddon.WebglAddon();
@@ -3865,6 +3985,7 @@ function attachTerminal(info) {
           let offset = 0;
           for (const chunk of chunks) { joined.set(chunk, offset); offset += chunk.byteLength; }
           await new Promise(resolve => term.write(joined, resolve));
+          typeahead.check();
         } else {
           const message = item.message;
           if (message.type === "paste_image" || message.type === "paste_image_error") {
@@ -3881,6 +4002,7 @@ function attachTerminal(info) {
             replaying = true;
             clearPendingCopy();
             term.options.disableStdin = true;
+            typeahead.reset();
             term.reset();
           }
           if (message.type === "resize") term.resize(message.cols, message.rows);
@@ -3890,7 +4012,7 @@ function attachTerminal(info) {
           }
           if (message.type === "control") {
             controller = message.id === clientId;
-            if (!controller) { clearPendingCopy(); cancelImageUpload(); }
+            if (!controller) { clearPendingCopy(); cancelImageUpload(); typeahead.reset(); }
             term.options.disableStdin = replaying || !controller;
             resize();
           }
@@ -3967,7 +4089,11 @@ function attachTerminal(info) {
       retry = setTimeout(connect, 2000);
     };
   }
-  term.onData(data => { if (controller && !replaying) send({ type: "input", data }); });
+  term.onData(data => {
+    if (!controller || replaying) return;
+    typeahead.input(data);
+    send({ type: "input", data });
+  });
   function takeControl() {
     if (!info.running) return;
     if (replaying) wantsControl = true;
